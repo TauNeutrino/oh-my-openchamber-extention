@@ -432,6 +432,8 @@ const STYLE = `
   border:2px solid var(--_f-muted); border-right-color:transparent;
   border-radius:50%; animation:omoc-spin .7s linear infinite;
 }
+.omoc-btn-ghost.is-danger { color:var(--_f-destructive); border-color:var(--_f-destructive); }
+.omoc-btn-ghost.is-danger:hover:not(:disabled) { color:var(--_f-destructive); background:var(--_f-hover); }
 .omoc-hint { font-size:11px; color:var(--_f-muted); }
 
 .omoc-card {
@@ -982,7 +984,7 @@ const runRegenerate = async (): Promise<void> => {
 
 // ------------------------------------------------------------ pack activate/update
 
-let packBusy: 'activate' | 'update-release' | 'update-bundled' | null = null;
+let packBusy: 'activate' | 'update-release' | 'update-bundled' | 'fresh-install' | null = null;
 
 /** Summarises an activate/update response for the feedback banner. */
 const packOutputDetail = (raw: Record<string, unknown>): string | undefined => {
@@ -1035,6 +1037,24 @@ const runPackUpdate = async (source: 'release' | 'bundled'): Promise<void> => {
     paint();
   } catch (error) {
     showBanner({ tone: 'error', title: 'Aktualisierung fehlgeschlagen', detail: errorDetail(error) });
+  } finally {
+    packBusy = null;
+    paint();
+  }
+};
+
+const runFreshInstall = async (): Promise<void> => {
+  if (packBusy) return;
+  packBusy = 'fresh-install';
+  paint();
+  try {
+    const raw = await serviceRequest('POST', '/fresh-install', { body: { projectDir } }) as Record<string, unknown>;
+    appState = { kind: 'ready', state: stateFromRaw(raw) };
+    clearEditorCaches();
+    showBanner({ tone: 'success', title: 'Fresh-Install abgeschlossen', detail: packOutputDetail(raw) }, 12_000);
+    paint();
+  } catch (error) {
+    showBanner({ tone: 'error', title: 'Fresh-Install fehlgeschlagen', detail: errorDetail(error) });
   } finally {
     packBusy = null;
     paint();
@@ -1363,6 +1383,29 @@ const buildAgentsTab = (state: ServiceState): HTMLElement => {
     void runPackUpdate('bundled');
   });
   toolbar.append(updateButton);
+  const freshButton = el('button', `omoc-btn-ghost${packBusy === 'fresh-install' ? ' is-busy' : ''}`, 'Fresh-Install (Pack zurücksetzen)') as HTMLButtonElement;
+  freshButton.type = 'button';
+  freshButton.disabled = packBusy !== null || !projectDir.trim();
+  freshButton.title = 'Destruktiv: löscht das Pack-Verzeichnis, die pack-eigenen Skills und ALLE Agentendateien (inkl. conductor.md, Modelle und custom-Blöcke). Danach Neuinstallation aus dem gebündelten Pack.';
+  let freshArmed = false;
+  const disarmFresh = () => {
+    freshArmed = false;
+    freshButton.textContent = 'Fresh-Install (Pack zurücksetzen)';
+    freshButton.classList.remove('is-danger');
+  };
+  freshButton.addEventListener('click', () => {
+    if (!freshArmed) {
+      freshArmed = true;
+      freshButton.textContent = 'Wirklich? Alles zurücksetzen';
+      freshButton.classList.add('is-danger');
+      freshButton.focus();
+      return;
+    }
+    disarmFresh();
+    void runFreshInstall();
+  });
+  freshButton.addEventListener('blur', disarmFresh);
+  toolbar.append(freshButton);
   const refresh = el('button', 'omoc-btn-ghost', 'Zustand neu laden');
   refresh.type = 'button';
   refresh.disabled = regenerating;

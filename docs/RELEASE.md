@@ -28,9 +28,17 @@ Repo-1-Release per CI und released die **Extension** selbst (Tag `ext/vX.Y.Z`).
    (`panel/main.js`, `service/main.js`, `service/pack/`).
 4. **Kein manuelles Editieren von `service/pack/`** — nur `npm run build` schreibt es.
 5. Update-Merge-Regeln gegenüber Projekten (nicht änderbar):
-   `chains.json` wird nie überschrieben; Agent-Dateien behalten Frontmatter
+   `chains.json`: Struktur (Personas/Tiers/Overlays) kommt aus dem Pack — neue
+   Einträge werden mit Pack-Default-Modellen ergänzt, entfernte fallen weg;
+   Modellwerte bestehender Einträge und `conductor` bleiben unberührt. Obsolete
+   Agentendateien (nicht mehr zur Struktur passend, nie `conductor.md`) werden
+   beim `/update-pack` automatisch entfernt. Agent-Dateien behalten Frontmatter
    (Modell, Permissions) und `<!-- custom:begin -->`-Blöcke — Updates erneuern nur
    die Doctrine-Abschnitte (via `generate-agents.mjs --refresh`).
+   Fresh-Install (`POST /fresh-install`) ist die destruktive Ausnahme: löscht
+   Pack-Verzeichnis, pack-eigene Skills und alle Agentendateien inkl.
+   `conductor.md` (Modelle/custom-Blöcke gehen verloren), setzt `chains.json`
+   auf Pack-Defaults zurück und installiert aus dem gebündelten Pack neu.
 
 Siehe auch: `AGENTS.md` in Repo 1 für die Pack-Release-Schritte
 (pack.json-Bump → Tag `pack/vX.Y.Z` → CI erzeugt Release + Manifest).

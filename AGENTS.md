@@ -16,4 +16,15 @@ OpenChamber-Extension (Panel + Host-Service). **Keine eigene Pack-Doctrine** —
 1. **Pack-Updates kommen per CI:** `.github/workflows/sync-pack.yml` läuft stündlich + manuell. Neues Repo-1-Release (`pack/vX.Y.Z`) erkannt → Repo 1 am Tag auschecken → `npm run build` → Bundles committen → GitHub-Release `ext/pack-vX.Y.Z` anlegen. **Niemals `service/pack/` von Hand editieren.**
 2. **Extension-eigene Releases** (Panel-/Service-Code): normale Commits auf `master`; die CI taggt Pack-Syncs automatisch. Eigene Extension-Releases manuell als `ext/vX.Y.Z`-Tag, wenn sich der Extension-Code ändert — Install in OpenChamber per Git-URL (`#ref` für einen festen Stand).
 3. **Runtime-Pull:** die Extension checkt `releases/latest` von Repo 1 und kann Pack-Releases direkt am Tag ziehen (über `pack-manifest.json`); die gebündelte Kopie ist der Offline-Fallback.
-4. Update-Merge-Regeln sind unveränderlich: `chains.json` wird nie überschrieben; Agent-Dateien behalten Frontmatter (Modell, Permissions) und `<!-- custom:begin -->`-Blöcke — Updates erneuern nur Doctrine-Abschnitte.
+4. Update-Merge-Regeln sind unveränderlich: `chains.json`: Struktur
+   (Personas/Tiers/Overlays) kommt aus dem Pack — neue Einträge werden mit
+   Pack-Default-Modellen ergänzt, entfernte fallen weg; Modellwerte bestehender
+   Einträge und `conductor` bleiben unberührt. Obsolete Agentendateien (nicht
+   mehr zur Struktur passend, nie conductor.md) werden beim `/update-pack`
+   automatisch entfernt. Agent-Dateien behalten Frontmatter (Modell,
+   Permissions) und `<!-- custom:begin -->`-Blöcke — Updates erneuern nur
+   Doctrine-Abschnitte. Für einen kompletten Neuanfang löscht die destruktive
+   Fresh-Install-Option (`POST /fresh-install`) das Pack-Verzeichnis, die
+   pack-eigenen Skills und alle Agentendateien inkl. `conductor.md`
+   (Modelle/custom-Blöcke gehen verloren), setzt `chains.json` auf die
+   Pack-Defaults zurück und installiert anschließend aus dem gebündelten Pack neu.

@@ -35,7 +35,7 @@ const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
 if (!PORT) throw new Error('OPENCHAMBER_SERVICE_PORT missing');
 if (!TOKEN) throw new Error('OPENCHAMBER_SERVICE_TOKEN missing');
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 /** The generator writes agent files and reads persona doctrine; give it room, but not forever. */
 const GENERATE_TIMEOUT_MS = 30_000;
 /** POST bodies carry a whole agent prompt body (up to 100 000 chars); JSON escaping can inflate that. */
@@ -728,6 +728,208 @@ const copyPackResources = async (projectDir: string): Promise<string[]> => {
   return steps;
 };
 
+/** Typed failure for unparseable chains input; the update path catches it and fails soft. */
+class ChainsMergeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ChainsMergeError';
+  }
+}
+
+const parseChainsObject = (raw: string, label: string): Record<string, unknown> => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ChainsMergeError(`${label} is not valid JSON`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ChainsMergeError(`${label} is not a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
+};
+
+const personasObject = (obj: Record<string, unknown>): Record<string, unknown> => {
+  const personas = obj.personas;
+  if (personas === undefined || personas === null) return {};
+  if (typeof personas !== 'object' || Array.isArray(personas)) {
+    throw new ChainsMergeError('chains.json "personas" is not an object');
+  }
+  return personas as Record<string, unknown>;
+};
+
+const personaSpec = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+
+/** A tiers/overlays group; null when absent or malformed (treated as no group). */
+const chainGroup = (spec: Record<string, unknown>, field: 'tiers' | 'overlays'): Record<string, unknown> | null => {
+  const value = spec[field];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+};
+
+const tokenizeMergeChange = (added: string[], removed: string[]): string => {
+  const tokens = [...added.map((name) => `+${name}`), ...removed.map((name) => `−${name}`)];
+  const capped = tokens.length > 6 ? [...tokens.slice(0, 6), '…'] : tokens;
+  return `chains.json: Struktur gemergt (${capped.join(', ')})`;
+};
+
+/**
+ * Additive structural merge of chains.json: the pack owns the STRUCTURE
+ * (personas, tiers, overlays), the project owns the MODEL VALUES.
+ *
+ * - `_doc` and every persona/group key come from the bundled pack; a persona
+ *   or group key the pack no longer ships is dropped.
+ * - For a key that survives, the installed rung array is kept verbatim (the
+ *   user's model choice); only a key the installed file lacks gets the bundled
+ *   default rung.
+ * - `conductor` is the project's value when present, else the bundled one.
+ * Returns null when the structure did not change (caller skips the write);
+ * throws ChainsMergeError on unparseable input (caller fails soft).
+ */
+const mergeChainsStructure = (bundledRaw: string, installedRaw: string): { merged: string; added: string[]; removed: string[] } | null => {
+  const bundledObj = parseChainsObject(bundledRaw, 'bundled chains.json');
+  const installedObj = parseChainsObject(installedRaw, 'installed chains.json');
+  const bundledPersonas = personasObject(bundledObj);
+  const installedPersonas = personasObject(installedObj);
+
+  const added: string[] = [];
+  const removed: string[] = [];
+
+  const mergedObj: Record<string, unknown> = {};
+  if (bundledObj._doc !== undefined) mergedObj._doc = bundledObj._doc;
+  if (isRungArray(installedObj.conductor)) mergedObj.conductor = installedObj.conductor;
+  else if (isRungArray(bundledObj.conductor)) mergedObj.conductor = bundledObj.conductor;
+
+  const mergedPersonas: Record<string, unknown> = {};
+  for (const [persona, bundledSpecUnknown] of Object.entries(bundledPersonas)) {
+    const bundledSpec = personaSpec(bundledSpecUnknown);
+    if (!bundledSpec) continue;
+    const installedSpec = personaSpec(installedPersonas[persona]) ?? {};
+    const isNewPersona = !(persona in installedPersonas);
+
+    const entry: Record<string, unknown> = {};
+
+    // default: installed value, else bundled — but only when bundled has one.
+    if (isRungArray(installedSpec.default)) entry.default = installedSpec.default;
+    else if (isRungArray(bundledSpec.default)) entry.default = bundledSpec.default;
+
+    for (const field of ['tiers', 'overlays'] as const) {
+      const bundledGroup = chainGroup(bundledSpec, field);
+      const installedGroup = chainGroup(installedSpec, field);
+      if (bundledGroup) {
+        const outGroup: Record<string, string[]> = {};
+        for (const [key, bundledRungs] of Object.entries(bundledGroup)) {
+          const installedRungs = installedGroup?.[key];
+          const rungs = isRungArray(installedRungs) ? installedRungs : isRungArray(bundledRungs) ? bundledRungs : null;
+          if (!rungs) continue;
+          outGroup[key] = rungs;
+          if (!installedGroup || !(key in installedGroup)) added.push(`${persona}.${key}`);
+        }
+        if (Object.keys(outGroup).length > 0) entry[field] = outGroup;
+        // keys the pack dropped in this group
+        if (installedGroup) {
+          for (const key of Object.keys(installedGroup)) {
+            if (!(key in bundledGroup)) removed.push(`${persona}-${key}`);
+          }
+        }
+      } else if (installedGroup) {
+        // group absent in the pack → omitted, its keys are dropped
+        for (const key of Object.keys(installedGroup)) removed.push(`${persona}-${key}`);
+      }
+    }
+
+    if (entry.default === undefined && entry.tiers === undefined && entry.overlays === undefined) continue;
+    mergedPersonas[persona] = entry;
+    if (isNewPersona) added.push(persona);
+  }
+
+  for (const persona of Object.keys(installedPersonas)) {
+    if (!(persona in bundledPersonas)) removed.push(persona);
+  }
+
+  mergedObj.personas = mergedPersonas;
+  if (added.length === 0 && removed.length === 0) return null;
+  return { merged: `${JSON.stringify(mergedObj, null, 2)}\n`, added, removed };
+};
+
+/** Top-level agent file stems only — the cleanup never descends into subdirectories. */
+const AGENT_FILE_STEM_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+/**
+ * Structural chains merge + obsolete-agent cleanup, the shared middle step of
+ * /update-pack (bundled and release). Runs BEFORE the generator refresh:
+ * agents introduced by the pack must already be expected when pruning, and the
+ * refresh afterwards creates their files. Fails soft — a missing or invalid
+ * chains.json skips merge/prune and never blocks the doctrine update.
+ */
+const mergeChainsAndPruneAgents = async (projectDir: string): Promise<string[]> => {
+  const steps: string[] = [];
+  const packDir = path.join(projectDir, '.opencode', 'oh-my-openchamber');
+  const installedPath = path.join(packDir, 'chains.json');
+
+  let installedRaw: string;
+  try {
+    installedRaw = await fsp.readFile(installedPath, 'utf8');
+  } catch {
+    return ['chains.json: Merge übersprungen (nicht installiert)'];
+  }
+  let bundledRaw: string;
+  try {
+    bundledRaw = await fsp.readFile(path.join(BUNDLED_PACK_DIR, 'chains.json'), 'utf8');
+  } catch {
+    return ['chains.json: Merge übersprungen (bundled chains.json fehlt)'];
+  }
+
+  let effectiveRaw = installedRaw;
+  try {
+    const result = mergeChainsStructure(bundledRaw, installedRaw);
+    if (result) {
+      await fsp.writeFile(installedPath, result.merged, 'utf8');
+      steps.push(tokenizeMergeChange(result.added, result.removed));
+      effectiveRaw = result.merged;
+    } else {
+      steps.push('chains.json: Struktur unverändert');
+    }
+  } catch (error) {
+    // Fail soft: an unparseable installed/bundled chains.json must not abort
+    // the doctrine update; skip both merge and prune (expected set unknown).
+    const reason = error instanceof ChainsMergeError ? error.message : 'unlesbar';
+    return [`chains.json: Merge übersprungen (${reason})`];
+  }
+
+  let expected: Set<string>;
+  try {
+    expected = new Set(deriveExpectedAgents(parseChains(effectiveRaw).chains).map((entry) => entry.agentId));
+  } catch {
+    return [...steps, 'Obsolete Agentendateien: Prüfung übersprungen (chains.json unlesbar)'];
+  }
+
+  const agentsDir = path.join(projectDir, '.opencode', 'agents');
+  let entries: import('node:fs').Dirent[];
+  try {
+    entries = await fsp.readdir(agentsDir, { withFileTypes: true });
+  } catch {
+    return [...steps, 'keine obsoleten Agentendateien'];
+  }
+  const obsolete: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+    const stem = entry.name.slice(0, -3);
+    if (stem === 'conductor' || !AGENT_FILE_STEM_RE.test(stem)) continue;
+    if (!expected.has(stem)) obsolete.push(entry.name);
+  }
+  obsolete.sort();
+  for (const file of obsolete) {
+    await fsp.rm(path.join(agentsDir, file), { force: true });
+  }
+  steps.push(obsolete.length > 0
+    ? `Obsolete Agentendateien entfernt: ${obsolete.join(', ')}`
+    : 'keine obsoleten Agentendateien');
+  return steps;
+};
+
 /**
  * First-install conductor.md (mirrors the pack's install.mjs): copy only when
  * missing, add the pack-version line, pin the model to the project's fresh
@@ -824,17 +1026,18 @@ const handleRegenerate = async (res: http.ServerResponse, projectDir: string): P
 };
 
 /**
- * Installs the vendored pack into a project: pack resources (chains.json only
- * when missing), then the plain generator run (creates missing agent files
- * only), then first-install conductor.md. Idempotent: a second run changes
- * nothing that /state reports.
+ * Runs the /activate install flow into `projectDir` and sends the response.
+ * Shared by /activate and /fresh-install (the latter prepends its destructive
+ * reset steps): pack resources (chains.json only when missing), the plain
+ * generator run (creates missing agent files only), then first-install
+ * conductor.md.
  */
-const handleActivate = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
+const activateIntoProject = async (res: http.ServerResponse, projectDir: string, leadingSteps: string[] = []): Promise<void> => {
   const bundled = await bundledPack();
   if (!bundled.version) {
     throw new HttpError(500, `no bundled pack payload (${BUNDLED_PACK_DIR}pack.json missing)`);
   }
-  const steps = await copyPackResources(projectDir);
+  const steps = [...leadingSteps, ...await copyPackResources(projectDir)];
   const generator = path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs');
   let generated: { stdout: string; stderr: string; code: number | null };
   try {
@@ -860,6 +1063,52 @@ const handleActivate = async (res: http.ServerResponse, projectDir: string): Pro
     ...(await buildState(projectDir)),
     output: { steps: [...steps, ...conductorSteps], ...generated },
   });
+};
+
+/**
+ * Installs the vendored pack into a project. Idempotent: a second run changes
+ * nothing that /state reports.
+ */
+const handleActivate = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
+  await activateIntoProject(res, projectDir);
+};
+
+/**
+ * Destructive reset for a fresh install: the pack directory, the pack-owned
+ * skills and every top-level agent file (conductor.md included) are deleted.
+ * Models and `<!-- custom:begin -->` blocks are intentionally lost — that is
+ * the point of the option; user skills stay untouched.
+ */
+const resetProjectForFreshInstall = async (projectDir: string): Promise<string[]> => {
+  const steps: string[] = [];
+  await fsp.rm(path.join(projectDir, '.opencode', 'oh-my-openchamber'), { recursive: true, force: true });
+  steps.push('Fresh-Install: Pack-Verzeichnis entfernt');
+  for (const skill of ['model-chains', 'codegraph']) {
+    await fsp.rm(path.join(projectDir, '.opencode', 'skills', skill), { recursive: true, force: true });
+  }
+  steps.push('Fresh-Install: pack-eigene Skills entfernt');
+  const agentsDir = path.join(projectDir, '.opencode', 'agents');
+  let removed = 0;
+  try {
+    const entries = await fsp.readdir(agentsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+      const stem = entry.name.slice(0, -3);
+      if (!AGENT_FILE_STEM_RE.test(stem)) continue;
+      await fsp.rm(path.join(agentsDir, entry.name), { force: true });
+      removed += 1;
+    }
+  } catch {
+    // No agents directory yet — nothing to delete.
+  }
+  steps.push(`Fresh-Install: ${removed} Agentendateien entfernt`);
+  return steps;
+};
+
+/** Full reset, then the exact /activate flow from the bundled pack. */
+const handleFreshInstall = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
+  const resetSteps = await resetProjectForFreshInstall(projectDir);
+  await activateIntoProject(res, projectDir, resetSteps);
 };
 
 /**
@@ -985,6 +1234,7 @@ const handleReleaseUpdatePack = async (res: http.ServerResponse, projectDir: str
   }
   const staged = await stageReleaseFiles(release.tag, manifest.files);
   const steps = await applyStagedPack(projectDir, staged);
+  steps.push(...await mergeChainsAndPruneAgents(projectDir));
   const generator = path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs');
   let generated: { stdout: string; stderr: string; code: number | null };
   try {
@@ -1034,6 +1284,7 @@ const handleUpdatePack = async (res: http.ServerResponse, projectDir: string, so
     throw new HttpError(400, 'pack not installed in this project — use POST /activate first');
   }
   const steps = await copyPackResources(projectDir);
+  steps.push(...await mergeChainsAndPruneAgents(projectDir));
   const generator = path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs');
   let generated: { stdout: string; stderr: string; code: number | null };
   try {
@@ -1164,6 +1415,11 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/activate' && req.method === 'POST') {
       const body = await readBody(req);
       await handleActivate(res, await absoluteDir(body.projectDir, 'projectDir'));
+      return;
+    }
+    if (url.pathname === '/fresh-install' && req.method === 'POST') {
+      const body = await readBody(req);
+      await handleFreshInstall(res, await absoluteDir(body.projectDir, 'projectDir'));
       return;
     }
     if (url.pathname === '/update-pack' && req.method === 'POST') {
