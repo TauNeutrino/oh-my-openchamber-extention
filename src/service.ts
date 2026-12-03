@@ -128,7 +128,12 @@ type AgentEntry = {
   customized: boolean;
   /** `pack-version:` frontmatter line of the agent file (null when absent). */
   agentPackVersion: string | null;
-  /** agentPackVersion differs from the bundled pack version (info: refresh via /update-pack). */
+  /**
+   * The agent's own doctrine changed (info: refresh via /update-pack). Since
+   * pack/v1.3.0 the comparison is per agent: stamped `doctrine-sha256` vs the
+   * bundled agents-digest.json entry; older installs/files fall back to the
+   * whole-pack version comparison.
+   */
   stale: boolean;
 };
 
@@ -245,6 +250,27 @@ const bundledPack = async (): Promise<{ name: string | null; version: string | n
   }
 };
 
+/**
+ * Reads the vendored per-agent doctrine digest (agents-digest.json, shipped
+ * since pack/v1.3.0). Missing or unparseable — older bundled packs, runtime
+ * pulls of older releases — degrades to null, which keeps the legacy
+ * pack-version staleness comparison in place.
+ */
+const bundledAgentDigest = async (): Promise<Map<string, string> | null> => {
+  try {
+    const parsed = JSON.parse(await fsp.readFile(path.join(BUNDLED_PACK_DIR, 'agents-digest.json'), 'utf8')) as Record<string, unknown>;
+    const agents = parsed.agents;
+    if (typeof agents !== 'object' || agents === null) return null;
+    const digest = new Map<string, string>();
+    for (const [agentId, value] of Object.entries(agents as Record<string, unknown>)) {
+      if (typeof value === 'string' && value.trim()) digest.set(agentId, value.trim());
+    }
+    return digest.size > 0 ? digest : null;
+  } catch {
+    return null;
+  }
+};
+
 const readBody = (req: http.IncomingMessage): Promise<Record<string, unknown>> => new Promise((resolve, reject) => {
   let body = '';
   req.on('data', (chunk: Buffer) => {
@@ -343,6 +369,15 @@ const parseAgentPackVersion = (parts: AgentFileParts): string | null => {
   return null;
 };
 
+/** Reads the `doctrine-sha256:` value from the frontmatter (null when absent). */
+const parseAgentDoctrineSha = (parts: AgentFileParts): string | null => {
+  for (const line of parts.head.slice(1)) {
+    const match = /^doctrine-sha256:\s*(.+)$/.exec(line.trim());
+    if (match) return match[1].trim() || null;
+  }
+  return null;
+};
+
 type AgentFileParts = { head: string[]; modelIndex: number; body: string };
 /**
  * Splits an agent file into frontmatter head lines and the prompt body while
@@ -417,7 +452,13 @@ const loadPackContext = async (projectDir: string): Promise<PackContext | null> 
 const agentFileFor = (projectDir: string, agentId: string): string =>
   path.join(projectDir, '.opencode', 'agents', `${agentId}.md`);
 
-const buildAgentEntry = async (projectDir: string, agentId: string, ctx: PackContext, bundledVersion: string | null): Promise<AgentEntry> => {
+const buildAgentEntry = async (
+  projectDir: string,
+  agentId: string,
+  ctx: PackContext,
+  bundledVersion: string | null,
+  agentDigest: Map<string, string> | null,
+): Promise<AgentEntry> => {
   const file = `${agentId}.md`;
   const entry: AgentEntry = {
     id: agentId,
@@ -440,14 +481,26 @@ const buildAgentEntry = async (projectDir: string, agentId: string, ctx: PackCon
   }
   const parts = splitAgentFile(markdown);
   entry.model = parts ? parseAgentModel(markdown) : null;
+  let doctrineSha: string | null = null;
   if (parts) {
     entry.bodyLength = parts.body.replace(/^\n/, '').length;
     entry.agentPackVersion = parseAgentPackVersion(parts);
+    doctrineSha = parseAgentDoctrineSha(parts);
   }
   entry.customized = mtimeMs > ctx.chainsMtimeMs;
   const rungs = ctx.referenceIndex.get(agentId);
   entry.inReference = rungs !== undefined && entry.model !== null && rungs.has(entry.model);
-  entry.stale = bundledVersion !== null && entry.agentPackVersion !== null && entry.agentPackVersion !== bundledVersion;
+  const expectedDigest = agentDigest?.get(agentId) ?? null;
+  // Per-agent contract (pack/v1.3.0): an agent is stale iff its own doctrine
+  // changed. Without both sides — a pre-v1.3.0 file or an older bundled pack —
+  // the whole-pack pack-version comparison applies exactly as before.
+  if (bundledVersion === null) {
+    entry.stale = false;
+  } else if (doctrineSha !== null && expectedDigest !== null) {
+    entry.stale = doctrineSha.toLowerCase() !== expectedDigest.toLowerCase();
+  } else {
+    entry.stale = entry.agentPackVersion !== null && entry.agentPackVersion !== bundledVersion;
+  }
   return entry;
 };
 
@@ -510,6 +563,7 @@ const codegraphReadiness = async (projectDir: string): Promise<{ cli: boolean; i
 
 const buildState = async (projectDir: string): Promise<StatePayload> => {
   const bundled = await bundledPack();
+  const agentDigest = await bundledAgentDigest();
   const installedPackVersion = await installedPackVersionOf(projectDir);
   const { info: latestRelease } = await fetchLatestRelease();
   const ctx = await loadPackContext(projectDir);
@@ -550,7 +604,7 @@ const buildState = async (projectDir: string): Promise<StatePayload> => {
   const agents: AgentEntry[] = [];
   for (const file of files) {
     const id = file.slice(0, -3);
-    agents.push(await buildAgentEntry(projectDir, id, ctx, bundled.version));
+    agents.push(await buildAgentEntry(projectDir, id, ctx, bundled.version, agentDigest));
   }
   payload.agents = agents;
 
@@ -654,9 +708,14 @@ const copyPackResources = async (projectDir: string): Promise<string[]> => {
   } catch {
     // bundled pack predates pack/v1.2.0 — no codegraph skill shipped yet
   }
-  for (const file of ['routes.md', 'generate-agents.mjs', 'pack.json']) {
-    await fsp.copyFile(path.join(BUNDLED_PACK_DIR, file), path.join(packDir, file));
-    steps.push(`${file} aktualisiert`);
+  for (const file of ['routes.md', 'generate-agents.mjs', 'pack.json', 'agents-digest.json']) {
+    try {
+      await fsp.copyFile(path.join(BUNDLED_PACK_DIR, file), path.join(packDir, file));
+      steps.push(`${file} aktualisiert`);
+    } catch (error) {
+      // Shipped since pack/v1.3.0; an older bundled copy simply lacks it.
+      if (file !== 'agents-digest.json') throw error;
+    }
   }
   const chainsTarget = path.join(packDir, 'chains.json');
   try {
@@ -1045,7 +1104,10 @@ const handleSetAgentModel = async (res: http.ServerResponse, projectDir: string,
   await fsp.writeFile(file, applyAgentModel(markdown, model), 'utf8');
   const ctx = await loadPackContext(projectDir);
   if (!ctx) throw new HttpError(500, 'chains.json disappeared while saving');
-  send(res, 200, { ok: true, agent: await buildAgentEntry(projectDir, agentId, ctx, (await bundledPack()).version) });
+  send(res, 200, {
+    ok: true,
+    agent: await buildAgentEntry(projectDir, agentId, ctx, (await bundledPack()).version, await bundledAgentDigest()),
+  });
 };
 
 const handleSetAgentBody = async (res: http.ServerResponse, projectDir: string, agentId: string, body: unknown): Promise<void> => {

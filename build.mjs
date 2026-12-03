@@ -16,7 +16,7 @@ const PACK_REPO = process.env.PACK_REPO ?? path.resolve('..', 'openchamber-orche
 const PACK_OUT = 'service/pack';
 
 const PACK_DIRS = ['personas', 'protocols', 'templates', path.join('skills', 'model-chains'), path.join('skills', 'codegraph')];
-const PACK_FILES = ['pack.json', 'generate-agents.mjs', 'conductor.md', 'chains.json', 'routes.md'];
+const PACK_FILES = ['pack.json', 'generate-agents.mjs', 'conductor.md', 'chains.json', 'routes.md', 'agents-digest.json'];
 
 const missing = [
   ...PACK_DIRS.map((dir) => (statSyncSafe(path.join(PACK_REPO, dir)) ? null : dir)),
