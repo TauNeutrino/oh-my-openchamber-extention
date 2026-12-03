@@ -1,6 +1,6 @@
 {
   "name": "omoc-manager",
-  "version": "0.1.0",
+  "version": "0.6.0",
   "private": true,
   "description": "Manage oh-my-openchamber packs from an OpenChamber panel: persona agents ↔ model chains overview with drift detection, regeneration, and the routing harness report.",
   "type": "module",
