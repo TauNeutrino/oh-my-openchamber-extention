@@ -35,7 +35,7 @@ const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
 if (!PORT) throw new Error('OPENCHAMBER_SERVICE_PORT missing');
 if (!TOKEN) throw new Error('OPENCHAMBER_SERVICE_TOKEN missing');
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 /** The generator writes agent files and reads persona doctrine; give it room, but not forever. */
 const GENERATE_TIMEOUT_MS = 30_000;
 /** POST bodies carry a whole agent prompt body (up to 100 000 chars); JSON escaping can inflate that. */
@@ -643,6 +643,17 @@ const copyPackResources = async (projectDir: string): Promise<string[]> => {
     { recursive: true, force: true },
   );
   steps.push('skills/model-chains/ aktualisiert');
+  // Shipped since pack/v1.2.0; the bundled copy may be older — copy only if present.
+  try {
+    await fsp.cp(
+      path.join(BUNDLED_PACK_DIR, 'skills', 'codegraph'),
+      path.join(projectDir, '.opencode', 'skills', 'codegraph'),
+      { recursive: true, force: true },
+    );
+    steps.push('skills/codegraph/ aktualisiert');
+  } catch {
+    // bundled pack predates pack/v1.2.0 — no codegraph skill shipped yet
+  }
   for (const file of ['routes.md', 'generate-agents.mjs', 'pack.json']) {
     await fsp.copyFile(path.join(BUNDLED_PACK_DIR, file), path.join(packDir, file));
     steps.push(`${file} aktualisiert`);
