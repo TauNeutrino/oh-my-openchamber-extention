@@ -135,28 +135,44 @@ const connectBridge = (): Bridge => {
 
 // ---------------------------------------------------------------- data model
 
-type ChainEntry = { model: string; variant: string | null };
+type ChainEntry = { model: string; variant: string | null; available: boolean | null };
 const readChainEntry = (value: unknown): ChainEntry | null => {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const hash = value.indexOf('#');
-  return hash > 0
-    ? { model: value.slice(0, hash), variant: value.slice(hash + 1) }
-    : { model: value, variant: null };
+  if (!value || typeof value !== 'object') return null;
+  const rung = value as Record<string, unknown>;
+  if (typeof rung.ref !== 'string' || !rung.ref.trim()) return null;
+  const hash = rung.ref.indexOf('#');
+  return {
+    model: hash > 0 ? rung.ref.slice(0, hash) : rung.ref,
+    variant: hash > 0 ? rung.ref.slice(hash + 1) : null,
+    available: rung.available === true ? true : rung.available === false ? false : null,
+  };
 };
 
 type ChainGroup = { label: string | null; rungs: ChainEntry[] };
 
+type ChainRung = { ref: string; available: boolean | null };
+
 type Chain = {
   persona: string;
-  default: string[] | null;
-  tiers: Record<string, string[]> | null;
-  overlays: Record<string, string[]> | null;
+  default: ChainRung[] | null;
+  tiers: Record<string, ChainRung[]> | null;
+  overlays: Record<string, ChainRung[]> | null;
+};
+
+type ModelInfo = { providerID: string; modelID: string; name: string; variants: string[] };
+type ChainsModelRef = { providerID: string; modelID: string };
+type ModelCatalog = {
+  source: 'opencode' | 'none';
+  fetchedAt: string;
+  models: ModelInfo[];
+  chainsModels: ChainsModelRef[];
 };
 
 type AgentRow = {
   id: string;
   file: string;
   model: string | null;
+  modelAvailable: boolean | null;
   /** Info-level: the model is documented among the rungs of the persona's chain. */
   inReference: boolean;
   /** Characters of the prompt body (after the frontmatter closing `---`). */
@@ -187,6 +203,12 @@ type ServiceState = {
   latestRelease: ReleaseInfo | null;
   releaseNewer: boolean;
   codegraph: { cli: boolean; indexed: boolean };
+  modelAvailability: {
+    source: 'opencode' | 'none';
+    fetchedAt: string | null;
+    unavailableConfiguredCount: number | null;
+    unavailableConfiguredRefs: string[];
+  };
 };
 
 type ReportCase = {
@@ -235,16 +257,16 @@ const derivedAgents = (chains: Chain[]): { id: string; model: string }[] => {
     if (tiers) {
       for (const tier of Object.keys(tiers)) {
         const first = (tiers[tier] ?? [])[0];
-        if (typeof first === 'string') list.push({ id: `${chain.persona}-${tier}`, model: first });
+        if (first && typeof first.ref === 'string') list.push({ id: `${chain.persona}-${tier}`, model: first.ref });
       }
     } else if (overlays) {
       for (const overlay of Object.keys(overlays)) {
         const first = (overlays[overlay] ?? [])[0];
-        if (typeof first === 'string') list.push({ id: `${chain.persona}-${overlay}`, model: first });
+        if (first && typeof first.ref === 'string') list.push({ id: `${chain.persona}-${overlay}`, model: first.ref });
       }
     } else if (chain.default?.length) {
       const first = chain.default[0];
-      if (typeof first === 'string') list.push({ id: chain.persona, model: first });
+      if (first && typeof first.ref === 'string') list.push({ id: chain.persona, model: first.ref });
     }
   }
   return list;
@@ -252,17 +274,19 @@ const derivedAgents = (chains: Chain[]): { id: string; model: string }[] => {
 
 const chainGroupsFor = (chain: Chain): ChainGroup[] => {
   const groups: ChainGroup[] = [];
+  const toEntries = (rungs: ChainRung[] | null | undefined): ChainEntry[] =>
+    (Array.isArray(rungs) ? rungs : []).map(readChainEntry).filter((entry): entry is ChainEntry => entry !== null);
   if (chain.default?.length) {
-    groups.push({ label: null, rungs: chain.default.map(readChainEntry).filter((entry): entry is ChainEntry => entry !== null) });
+    groups.push({ label: null, rungs: toEntries(chain.default) });
   }
   if (chain.tiers) {
     for (const [tier, rungs] of Object.entries(chain.tiers)) {
-      groups.push({ label: tier, rungs: (rungs ?? []).map(readChainEntry).filter((entry): entry is ChainEntry => entry !== null) });
+      groups.push({ label: tier, rungs: toEntries(rungs) });
     }
   }
   if (chain.overlays) {
     for (const [overlay, rungs] of Object.entries(chain.overlays)) {
-      groups.push({ label: overlay, rungs: (rungs ?? []).map(readChainEntry).filter((entry): entry is ChainEntry => entry !== null) });
+      groups.push({ label: overlay, rungs: toEntries(rungs) });
     }
   }
   return groups;
@@ -483,6 +507,65 @@ const STYLE = `
 .omoc-model-edit { display:flex; gap:5px; align-items:center; width:100%; min-width:0; flex-wrap:wrap; }
 .omoc-model-edit .omoc-input { flex:1 1 200px; font-family:var(--_f-mono); }
 .omoc-model-hint { font-size:10.5px; color:var(--_f-muted); overflow-wrap:anywhere; }
+.omoc-rung.is-unavailable { color:var(--_f-destructive); text-decoration:line-through; }
+.omoc-rung-flag {
+  font-size:9px; color:var(--_f-destructive); border:1px solid var(--_f-destructive);
+  border-radius:4px; padding:0 3px; margin-left:1px;
+}
+
+.omoc-model-picker {
+  flex:1 1 100%; display:flex; flex-direction:column; gap:6px; min-width:0;
+  border:1px solid var(--_f-border); border-radius:var(--_f-radius);
+  padding:8px; background:var(--_f-card);
+}
+.omoc-model-picker-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.omoc-model-picker-title { font-size:11px; font-weight:600; overflow-wrap:anywhere; }
+.omoc-model-picker-close {
+  flex:none; border:0; background:transparent; color:var(--_f-muted);
+  cursor:pointer; font-size:14px; line-height:1; padding:0 2px;
+}
+.omoc-model-picker-close:hover { color:var(--_f-fg); }
+.omoc-model-list {
+  display:flex; flex-direction:column; gap:7px; max-height:280px; overflow:auto;
+  border-top:1px solid var(--_f-border); border-bottom:1px solid var(--_f-border);
+  padding:6px 0;
+}
+.omoc-model-list [hidden] { display:none !important; }
+.omoc-model-group { display:flex; flex-direction:column; gap:3px; }
+.omoc-model-group-label {
+  font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--_f-muted);
+  padding:2px 3px;
+}
+.omoc-model-option {
+  display:flex; flex-direction:column; gap:3px; border-radius:6px; padding:2px 3px;
+}
+.omoc-model-option.is-current { background:var(--_f-hover); }
+.omoc-model-option.is-unavailable { opacity:.55; }
+.omoc-model-option-main {
+  display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; width:100%;
+  appearance:none; border:0; background:transparent; color:var(--_f-fg);
+  text-align:left; cursor:pointer; padding:3px 4px; border-radius:5px;
+}
+.omoc-model-option-main:hover:not(:disabled) { background:var(--_f-hover); }
+.omoc-model-option-main:disabled { cursor:default; }
+.omoc-model-option-name { font-size:11.5px; font-weight:600; overflow-wrap:anywhere; }
+.omoc-model-option-id { font-family:var(--_f-mono); font-size:10px; color:var(--_f-muted); overflow-wrap:anywhere; }
+.omoc-model-option-flag { font-size:9.5px; color:var(--_f-destructive); border:1px solid var(--_f-destructive); border-radius:4px; padding:0 3px; }
+.omoc-model-option-current { font-size:9.5px; color:var(--_f-primary); padding-left:4px; }
+.omoc-variant-chips { display:flex; flex-wrap:wrap; gap:4px; padding:0 4px 4px; }
+.omoc-variant-chip {
+  appearance:none; cursor:pointer; font-size:10px; padding:1px 7px;
+  border:1px solid var(--_f-border); border-radius:999px;
+  background:transparent; color:var(--_f-muted);
+}
+.omoc-variant-chip:hover:not(:disabled) { color:var(--_f-fg); background:var(--_f-hover); }
+.omoc-variant-chip.is-current { color:var(--_f-primary-foreground); background:var(--_f-primary); border-color:transparent; font-weight:600; }
+.omoc-variant-chip:disabled { opacity:.55; cursor:default; }
+.omoc-model-manual { font-size:10.5px; color:var(--_f-muted); }
+.omoc-model-manual > summary { cursor:pointer; user-select:none; }
+.omoc-model-manual > summary:hover { color:var(--_f-fg); }
+.omoc-model-manual-body { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:5px; }
+.omoc-model-manual-body .omoc-input { flex:1 1 180px; font-family:var(--_f-mono); }
 
 .omoc-details { border:0; padding:0; margin:0; }
 .omoc-details > summary {
@@ -660,8 +743,14 @@ let regenerating = false;
 let inputsDirty = false;
 
 // Ephemeral editing state — read by paint(), written by the card builders.
-// modelEdit: the agent whose model row is an inline editor (null = display).
-let modelEdit: { id: string; value: string; busy: boolean } | null = null;
+// modelPicker: the agent whose model popup is open (null = display).
+// busy disables the picker while /set-agent-model runs.
+type ModelPickerState = { id: string; query: string; expanded: string | null; busy: boolean };
+let modelPicker: ModelPickerState | null = null;
+// Live OpenCode model catalog for the picker (lazy, service-cached).
+let modelCatalog: ModelCatalog | null = null;
+let modelCatalogLoading: Promise<void> | null = null;
+let modelCatalogError: string | null = null;
 // Body editor bookkeeping per agent id: open editors survive repaints, drafts
 // live in a map so a repaint never loses typed text.
 const bodyOpen = new Set<string>();
@@ -737,6 +826,51 @@ const serviceRequest = async (
   return parsed;
 };
 
+const readModelInfo = (value: unknown): ModelInfo | null => {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.providerID !== 'string' || typeof raw.modelID !== 'string') return null;
+  return {
+    providerID: raw.providerID,
+    modelID: raw.modelID,
+    name: typeof raw.name === 'string' && raw.name ? raw.name : raw.modelID,
+    variants: (Array.isArray(raw.variants) ? raw.variants : []).filter((variant): variant is string => typeof variant === 'string'),
+  };
+};
+
+/** Lazy /models fetch (service caches 60 s); callers paint when it resolves. */
+const ensureModelCatalog = async (): Promise<void> => {
+  if (modelCatalog) return;
+  if (modelCatalogLoading) return modelCatalogLoading;
+  modelCatalogLoading = (async () => {
+    try {
+      const raw = await serviceRequest('GET', '/models', { query: { projectDir } }) as Record<string, unknown>;
+      modelCatalog = {
+        source: raw.source === 'opencode' ? 'opencode' : 'none',
+        fetchedAt: typeof raw.fetchedAt === 'string' ? raw.fetchedAt : '',
+        models: (Array.isArray(raw.models) ? raw.models : [])
+          .map(readModelInfo)
+          .filter((model): model is ModelInfo => model !== null),
+        chainsModels: (Array.isArray(raw.chainsModels) ? raw.chainsModels : [])
+          .flatMap((entry) => {
+            if (!entry || typeof entry !== 'object') return [];
+            const ref = entry as Record<string, unknown>;
+            return typeof ref.providerID === 'string' && typeof ref.modelID === 'string'
+              ? [{ providerID: ref.providerID, modelID: ref.modelID }]
+              : [];
+          }),
+      };
+      modelCatalogError = null;
+    } catch (error) {
+      modelCatalog = { source: 'none', fetchedAt: '', models: [], chainsModels: [] };
+      modelCatalogError = errorDetail(error);
+    } finally {
+      modelCatalogLoading = null;
+    }
+  })();
+  return modelCatalogLoading;
+};
+
 const asAgentRow = (raw: unknown): AgentRow | null => {
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Record<string, unknown>;
@@ -745,6 +879,7 @@ const asAgentRow = (raw: unknown): AgentRow | null => {
     id: value.id,
     file: value.file,
     model: typeof value.model === 'string' && value.model ? value.model : null,
+    modelAvailable: value.modelAvailable === true ? true : value.modelAvailable === false ? false : null,
     inReference: value.inReference === true,
     bodyLength: typeof value.bodyLength === 'number' && Number.isFinite(value.bodyLength) ? value.bodyLength : 0,
     customized: value.customized === true,
@@ -753,12 +888,38 @@ const asAgentRow = (raw: unknown): AgentRow | null => {
   };
 };
 
+const readChainRung = (value: unknown): ChainRung | null => {
+  if (!value || typeof value !== 'object') return null;
+  const rung = value as Record<string, unknown>;
+  if (typeof rung.ref !== 'string' || !rung.ref.trim()) return null;
+  return { ref: rung.ref, available: rung.available === true ? true : rung.available === false ? false : null };
+};
+
+const readChain = (value: unknown): Chain | null => {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.persona !== 'string') return null;
+  const rungs = (input: unknown): ChainRung[] => (Array.isArray(input) ? input : [])
+    .map(readChainRung)
+    .filter((rung): rung is ChainRung => rung !== null);
+  const group = (input: unknown): Record<string, ChainRung[]> | null => {
+    if (!input || typeof input !== 'object') return null;
+    return Object.fromEntries(Object.entries(input as Record<string, unknown>).map(([key, list]) => [key, rungs(list)]));
+  };
+  return {
+    persona: raw.persona,
+    default: Array.isArray(raw.default) ? rungs(raw.default) : null,
+    tiers: group(raw.tiers),
+    overlays: group(raw.overlays),
+  };
+};
+
 const stateFromRaw = (raw: Record<string, unknown>): ServiceState => ({
   projectDir: typeof raw.projectDir === 'string' ? raw.projectDir : projectDir,
   packInstalled: raw.packInstalled === true,
   generator: typeof raw.generator === 'string' ? raw.generator : null,
   chainsDoc: typeof raw.chainsDoc === 'string' ? raw.chainsDoc : null,
-  chains: Array.isArray(raw.chains) ? raw.chains as Chain[] : [],
+  chains: (Array.isArray(raw.chains) ? raw.chains : []).map(readChain).filter((chain): chain is Chain => chain !== null),
   agents: (Array.isArray(raw.agents) ? raw.agents : []).map(asAgentRow).filter((entry): entry is AgentRow => entry !== null),
   reference: (Array.isArray(raw.reference) ? raw.reference as ReferenceEntry[] : [])
     .filter((entry) => entry && typeof entry.kind === 'string' && typeof entry.agentId === 'string'),
@@ -776,6 +937,21 @@ const stateFromRaw = (raw: Record<string, unknown>): ServiceState => ({
   codegraph: (() => {
     const value = raw.codegraph && typeof raw.codegraph === 'object' ? raw.codegraph as Record<string, unknown> : {};
     return { cli: value.cli === true, indexed: value.indexed === true };
+  })(),
+  modelAvailability: (() => {
+    const value = raw.modelAvailability && typeof raw.modelAvailability === 'object'
+      ? raw.modelAvailability as Record<string, unknown>
+      : {};
+    return {
+      source: value.source === 'opencode' ? 'opencode' : 'none',
+      fetchedAt: typeof value.fetchedAt === 'string' ? value.fetchedAt : null,
+      unavailableConfiguredCount: typeof value.unavailableConfiguredCount === 'number'
+        && Number.isFinite(value.unavailableConfiguredCount)
+        ? value.unavailableConfiguredCount
+        : null,
+      unavailableConfiguredRefs: (Array.isArray(value.unavailableConfiguredRefs) ? value.unavailableConfiguredRefs : [])
+        .filter((ref): ref is string => typeof ref === 'string'),
+    };
   })(),
 });
 
@@ -804,6 +980,10 @@ const loadState = async (): Promise<void> => {
     appState = { kind: 'ready', state };
     if (banner && banner.sticky) dismissBanner();
     paint();
+    // Warm the picker cache once per state load; badges already come from /state.
+    void ensureModelCatalog().then(() => {
+      if (modelPicker) paint();
+    });
   } catch (error) {
     if (seq !== loadSeq) return;
     const alive = await checkServiceAlive();
@@ -850,7 +1030,9 @@ const applyDirs = (): void => {
   packDir = (inputPack.value.trim() || DEFAULT_PACK_DIR);
   store.set(PROJECT_DIR_KEY, projectDir);
   store.set(PACK_DIR_KEY, packDir);
-  modelEdit = null;
+  modelPicker = null;
+  modelCatalog = null;
+  modelCatalogError = null;
   bodyOpen.clear();
   clearEditorCaches();
   void loadState();
@@ -918,7 +1100,7 @@ const saveAgentBody = async (id: string, value: string): Promise<void> => {
 };
 
 const saveAgentModel = async (id: string, value: string): Promise<void> => {
-  if (modelEdit?.busy) return;
+  if (modelPicker?.busy) return;
   const trimmed = value.trim();
   const MODEL_RE = /^[\w.-]+\/[\w.-]+(#\w+)?$/;
   if (!MODEL_RE.test(trimmed)) {
@@ -929,19 +1111,19 @@ const saveAgentModel = async (id: string, value: string): Promise<void> => {
     });
     return;
   }
-  modelEdit = { id, value: trimmed, busy: true };
+  modelPicker = { id, query: modelPicker?.query ?? '', expanded: modelPicker?.expanded ?? null, busy: true };
   paint();
   try {
     const raw = await serviceRequest('POST', '/set-agent-model', { body: { projectDir, agentId: id, model: trimmed } }) as Record<string, unknown>;
     const entry = asAgentRow(raw.agent);
     if (!entry) throw new Error('Der Dienst lieferte keinen aktualisierten Agenten.');
     mergeAgent(entry);
-    modelEdit = null;
+    modelPicker = null;
     showBanner({ tone: 'success', title: `Modell von ${id} gespeichert`, detail: trimmed }, 4_000);
     paint();
   } catch (error) {
-    // Revert: close the editor and fall back to the previously stored model.
-    modelEdit = null;
+    // Revert: close the picker and fall back to the previously stored model.
+    modelPicker = null;
     showBanner({ tone: 'error', title: `Modell von ${id} konnte nicht gespeichert werden`, detail: errorDetail(error) });
     paint();
   }
@@ -1136,6 +1318,25 @@ const buildCodegraphHint = (state: ServiceState): HTMLElement => {
   return row;
 };
 
+const buildModelHint = (state: ServiceState): HTMLElement | null => {
+  const availability = state.modelAvailability;
+  const row = el('div', 'omoc-pack-ok');
+  if (availability.source !== 'opencode') {
+    row.append(badge('info', 'modelle'), el('span', '',
+      'Verfügbare Modelle konnten nicht geladen werden (opencode CLI).'));
+    row.title = 'Die Modellliste (`opencode api get /api/model`) ist nicht erreichbar; Verfügbarkeits-Badges entfallen, die Modellauswahl bleibt manuell möglich.';
+    return row;
+  }
+  const count = availability.unavailableConfiguredCount ?? 0;
+  if (count <= 0) return null;
+  const refs = availability.unavailableConfiguredRefs;
+  const shown = refs.length > 6 ? [...refs.slice(0, 6), '…'] : refs;
+  row.append(badge('warning', 'modelle'), el('span', '',
+    `${count} konfigurierte Modelle sind nicht verfügbar: ${shown.join(', ')}`));
+  row.title = refs.join('\n');
+  return row;
+};
+
 /**
  * Persistent pack state banner (above the tabs). Drives the extension's role
  * as distribution vehicle: activate when missing, update when outdated,
@@ -1214,15 +1415,166 @@ const buildRungs = (group: ChainGroup): HTMLElement => {
   group.rungs.forEach((rung, index) => {
     if (index > 0) rungs.append(el('span', 'omoc-arrow', '→'));
     const full = rung.variant ? `${rung.model}#${rung.variant}` : rung.model;
-    const node = el('span', index === 0 ? 'omoc-rung is-primary' : 'omoc-rung is-fallback', shortModel(full));
-    node.title = full;
+    const unavailable = rung.available === false;
+    const node = el('span', `${index === 0 ? 'omoc-rung is-primary' : 'omoc-rung is-fallback'}${unavailable ? ' is-unavailable' : ''}`, shortModel(full));
+    node.title = unavailable ? `${full} — nicht verfügbar (fehlt in der OpenCode-Modellliste)` : full;
     rungs.append(node);
+    if (unavailable) rungs.append(el('span', 'omoc-rung-flag', 'nicht verfügbar'));
   });
   wrap.append(rungs);
   return wrap;
 };
 
 // ---------------------------------------------------------------- agent card
+
+const splitModelRef = (ref: string | null): { base: string; variant: string | null } => {
+  if (!ref) return { base: '', variant: null };
+  const hash = ref.indexOf('#');
+  return hash > 0 ? { base: ref.slice(0, hash), variant: ref.slice(hash + 1) } : { base: ref, variant: null };
+};
+
+/**
+ * Model popup: searchable list grouped by provider (name primary, id secondary),
+ * variant chips on expansion, unavailable entries greyed out and not selectable,
+ * plus a manual-entry fallback for models the live list does not know.
+ */
+const buildModelPicker = (agentId: string, current: string | null): HTMLElement => {
+  const picker = modelPicker;
+  if (!picker) return el('span');
+  const { base: currentBase, variant: currentVariant } = splitModelRef(current);
+  const wrap = el('div', 'omoc-model-picker');
+  const head = el('div', 'omoc-model-picker-head');
+  head.append(el('span', 'omoc-model-picker-title', `Modell für ${agentId}`));
+  const close = el('button', 'omoc-model-picker-close', '×') as HTMLButtonElement;
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Modellauswahl schließen');
+  close.addEventListener('click', () => {
+    modelPicker = null;
+    paint();
+  });
+  head.append(close);
+  wrap.append(head);
+
+  const search = el('input', 'omoc-input') as HTMLInputElement;
+  search.type = 'search';
+  search.placeholder = 'Modell suchen (Name, provider/model) …';
+  search.value = picker.query;
+  search.spellcheck = false;
+  search.setAttribute('aria-label', `Modelle für ${agentId} durchsuchen`);
+  wrap.append(search);
+
+  const list = el('div', 'omoc-model-list');
+  const catalog = modelCatalog;
+  const filterables: HTMLElement[] = [];
+  if (!catalog) {
+    list.append(el('span', 'omoc-hint', modelCatalogError
+      ? `Modellliste nicht verfügbar (${modelCatalogError}) — nutze „Eigenes Modell…“.`
+      : 'Modellliste wird geladen …'));
+  } else {
+    const liveKeys = new Set(catalog.models.map((model) => `${model.providerID}/${model.modelID}`));
+    const extras: ModelInfo[] = catalog.chainsModels
+      .filter((model) => !liveKeys.has(`${model.providerID}/${model.modelID}`))
+      .map((model) => ({ ...model, name: `${model.modelID} (chains.json)`, variants: [] }));
+    const all = [...catalog.models, ...extras];
+    const byProvider = new Map<string, ModelInfo[]>();
+    for (const model of all) {
+      const bucket = byProvider.get(model.providerID) ?? [];
+      bucket.push(model);
+      byProvider.set(model.providerID, bucket);
+    }
+    for (const [providerID, models] of [...byProvider.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      const group = el('div', 'omoc-model-group');
+      group.append(el('div', 'omoc-model-group-label', providerID));
+      for (const model of models) {
+        const key = `${providerID}/${model.modelID}`;
+        // The live list decides availability; chains-only refs are unknown (but
+        // selectable) when the live list is entirely unavailable.
+        const available = catalog.source === 'opencode' ? liveKeys.has(key) : null;
+        const row = el('div', `omoc-model-option${available === false ? ' is-unavailable' : ''}${currentBase === key ? ' is-current' : ''}`);
+        row.dataset.search = `${model.name} ${key}`.toLowerCase();
+        const main = el('button', 'omoc-model-option-main') as HTMLButtonElement;
+        main.type = 'button';
+        main.disabled = available === false || picker.busy;
+        const name = el('span', 'omoc-model-option-name', model.name);
+        const id = el('span', 'omoc-model-option-id', key);
+        main.append(name, id);
+        if (available === false) main.append(el('span', 'omoc-model-option-flag', 'nicht verfügbar'));
+        main.addEventListener('click', () => {
+          if (available === false) return;
+          if (model.variants.length === 0) {
+            void saveAgentModel(agentId, key);
+            return;
+          }
+          modelPicker = { ...(modelPicker as ModelPickerState), expanded: key };
+          paint();
+        });
+        row.append(main);
+
+        if (available !== false && model.variants.length > 0 && picker.expanded === key) {
+          const chips = el('div', 'omoc-variant-chips');
+          const addChip = (label: string, variant: string | null, selected: boolean): void => {
+            const chip = el('button', `omoc-variant-chip${selected ? ' is-current' : ''}`, label) as HTMLButtonElement;
+            chip.type = 'button';
+            chip.disabled = picker.busy;
+            chip.addEventListener('click', () => void saveAgentModel(agentId, variant ? `${key}#${variant}` : key));
+            chips.append(chip);
+          };
+          addChip('Standard', null, currentBase === key && !currentVariant);
+          for (const variant of model.variants) {
+            addChip(`#${variant}`, variant, currentBase === key && currentVariant === variant);
+          }
+          row.append(chips);
+        } else if (currentBase === key) {
+          row.append(el('span', 'omoc-model-option-current', 'aktuell'));
+        }
+        group.append(row);
+      }
+      list.append(group);
+      filterables.push(group);
+    }
+    if (all.length === 0) list.append(el('span', 'omoc-hint', 'Keine Chat-Modelle in der Liste.'));
+  }
+  wrap.append(list);
+
+  const applyFilter = (): void => {
+    const query = search.value.trim().toLowerCase();
+    for (const group of filterables) {
+      let visible = 0;
+      for (const node of Array.from(group.querySelectorAll<HTMLElement>('.omoc-model-option'))) {
+        const match = query.length === 0 || (node.dataset.search ?? '').includes(query);
+        node.hidden = !match;
+        if (match) visible += 1;
+      }
+      group.hidden = visible === 0;
+    }
+  };
+  search.addEventListener('input', applyFilter);
+
+  const manual = el('details', 'omoc-model-manual');
+  manual.append(el('summary', '', 'Eigenes Modell…'));
+  const manualWrap = el('div', 'omoc-model-manual-body');
+  const manualInput = el('input', 'omoc-input omoc-code') as HTMLInputElement;
+  manualInput.type = 'text';
+  manualInput.spellcheck = false;
+  manualInput.placeholder = 'provider/model[#variant]';
+  manualInput.value = current ?? '';
+  manualInput.disabled = picker.busy;
+  manualInput.setAttribute('aria-label', `Eigenes Modell für ${agentId}`);
+  const manualSave = el('button', `omoc-btn${picker.busy ? ' is-busy' : ''}`, 'Übernehmen') as HTMLButtonElement;
+  manualSave.type = 'button';
+  manualSave.disabled = picker.busy;
+  manualSave.addEventListener('click', () => void saveAgentModel(agentId, manualInput.value));
+  manualInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void saveAgentModel(agentId, manualInput.value);
+    }
+  });
+  manualWrap.append(manualInput, manualSave);
+  manual.append(manualWrap);
+  wrap.append(manual);
+  return wrap;
+};
 
 /**
  * One card per agent. The model is the prominent element and editable inline;
@@ -1275,50 +1627,27 @@ const buildAgentCard = (agentId: string, state: ServiceState, expected: Map<stri
     value.title = `Erster Rung der Kette in chains.json: ${expectedModel}`;
     modelRow.append(value);
     modelRow.append(el('span', 'omoc-model-hint', 'Agentendatei fehlt — entsteht beim „Fehlende Agents erzeugen“.'));
-  } else if (modelEdit && modelEdit.id === agentId) {
-    const edit = el('div', 'omoc-model-edit');
-    const input = el('input', 'omoc-input omoc-code') as HTMLInputElement;
-    input.type = 'text';
-    input.value = modelEdit.value;
-    input.spellcheck = false;
-    input.placeholder = 'provider/model[#variant]';
-    input.setAttribute('aria-label', `Modell für ${agentId}`);
-    input.disabled = modelEdit.busy;
-    const save = el('button', `omoc-btn${modelEdit.busy ? ' is-busy' : ''}`, 'Speichern') as HTMLButtonElement;
-    save.type = 'button';
-    save.disabled = modelEdit.busy;
-    const cancel = el('button', 'omoc-btn-ghost', 'Abbrechen') as HTMLButtonElement;
-    cancel.type = 'button';
-    cancel.disabled = modelEdit.busy;
-    save.addEventListener('click', () => void saveAgentModel(agentId, input.value));
-    input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
-        event.preventDefault();
-        void saveAgentModel(agentId, input.value);
-      } else if (event.key === 'Escape') {
-        event.preventDefault();
-        modelEdit = null;
-        paint();
-      }
-    });
-    cancel.addEventListener('click', () => {
-      modelEdit = null;
-      paint();
-    });
-    edit.append(input, save, cancel);
-    modelRow.append(edit);
+  } else if (modelPicker && modelPicker.id === agentId) {
+    modelRow.append(buildModelPicker(agentId, agent?.model ?? null));
   } else if (agent) {
     modelRow.append(el('span', 'omoc-model-label', 'Modell'));
     const model = agent.model;
     const value = el('span', `omoc-model-value${model ? '' : ' is-missing'}`, model ? model : 'kein Modell gesetzt');
     if (model) value.title = model;
     modelRow.append(value);
+    if (model && agent.modelAvailable === false) {
+      modelRow.append(badge('warning', 'nicht verfügbar',
+        'Dieses Modell fehlt in der OpenCode-Modellliste (`opencode api get /api/model`) oder ist kein Chat-Modell.'));
+    }
     const pencil = el('button', 'omoc-pencil', '✎ Modell') as HTMLButtonElement;
     pencil.type = 'button';
     pencil.setAttribute('aria-label', `Modell von ${agentId} bearbeiten`);
     pencil.addEventListener('click', () => {
-      modelEdit = { id: agentId, value: model ?? '', busy: false };
+      modelPicker = { id: agentId, query: '', expanded: null, busy: false };
       paint();
+      void ensureModelCatalog().then(() => {
+        if (modelPicker?.id === agentId) paint();
+      });
     });
     modelRow.append(pencil);
     if (!agent.inReference && !isConductor) {
@@ -1730,6 +2059,8 @@ const paint = (): void => {
     const packBanner = buildPackBanner(appState.state);
     if (packBanner) packNodes.push(packBanner);
     packNodes.push(buildCodegraphHint(appState.state));
+    const modelHint = buildModelHint(appState.state);
+    if (modelHint) packNodes.push(modelHint);
   }
   packBannerHost.replaceChildren(...packNodes);
   tabAgents.setAttribute('aria-selected', String(activeTab === 'agents'));

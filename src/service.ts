@@ -25,6 +25,7 @@
 
 import http from 'node:http';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
@@ -35,7 +36,7 @@ const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
 if (!PORT) throw new Error('OPENCHAMBER_SERVICE_PORT missing');
 if (!TOKEN) throw new Error('OPENCHAMBER_SERVICE_TOKEN missing');
 
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 /** The generator writes agent files and reads persona doctrine; give it room, but not forever. */
 const GENERATE_TIMEOUT_MS = 30_000;
 /** POST bodies carry a whole agent prompt body (up to 100 000 chars); JSON escaping can inflate that. */
@@ -120,6 +121,8 @@ type AgentEntry = {
   id: string;
   file: string;
   model: string | null;
+  /** Live-list availability of the agent's model (null when the list is unavailable). */
+  modelAvailable: boolean | null;
   /** Info-level: the agent's model is documented among the rungs of its chains.json persona. */
   inReference: boolean;
   /** Characters of the prompt body (everything after the frontmatter closing `---`). */
@@ -143,15 +146,39 @@ type ReferenceEntry = {
   detail: string;
 };
 
+/** A chains rung decorated with live-list availability (variant ignored). */
+type ChainRungState = { ref: string; available: boolean | null };
+
+type ChainEntryState = {
+  persona: string;
+  default: ChainRungState[] | null;
+  tiers: Record<string, ChainRungState[]> | null;
+  overlays: Record<string, ChainRungState[]> | null;
+};
+
+type ModelInfo = { providerID: string; modelID: string; name: string; variants: string[] };
+type ChainsModelRef = { providerID: string; modelID: string };
+type ModelCatalog = { source: 'opencode' | 'none'; fetchedAt: string; models: ModelInfo[] };
+type ModelAvailability = {
+  source: 'opencode' | 'none';
+  fetchedAt: string | null;
+  /** Distinct configured refs (agents + installed chain rungs) missing from the live list; null when unavailable. */
+  unavailableConfiguredCount: number | null;
+  /** The same refs, sorted, capped list is up to the panel; empty when the live list is unavailable. */
+  unavailableConfiguredRefs: string[];
+};
+
 type StatePayload = {
   ok: true;
   projectDir: string;
   packInstalled: boolean;
   generator: string;
   chainsDoc: string | null;
-  chains: ChainEntry[];
+  chains: ChainEntryState[];
   agents: AgentEntry[];
   reference: ReferenceEntry[];
+  /** Live OpenCode model-list state for the panel's availability badges/picker. */
+  modelAvailability: ModelAvailability;
   /** Version of the pack vendored into this extension (service/pack/pack.json). */
   bundledPackVersion: string | null;
   /** Version of the project's installed pack (.opencode/oh-my-openchamber/pack.json). */
@@ -464,6 +491,7 @@ const buildAgentEntry = async (
     id: agentId,
     file,
     model: null,
+    modelAvailable: null,
     inReference: false,
     bodyLength: 0,
     customized: false,
@@ -561,6 +589,200 @@ const codegraphReadiness = async (projectDir: string): Promise<{ cli: boolean; i
   }
 };
 
+const OPENCODE_PROBE_TIMEOUT_MS = 3000;
+const OPENCODE_API_TIMEOUT_MS = 15_000;
+const MODEL_CACHE_MS = 60_000;
+
+/**
+ * `<command> --version` probe for the OpenCode CLI. ENOENT falls back to the
+ * Windows `.cmd` shim once; any error means "not usable". Never rejects.
+ */
+const probeOpencodeBin = (command: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    const attempt = (candidate: string, shell: boolean, retryShim: boolean): void => {
+      try {
+        execFile(candidate, ['--version'], { timeout: OPENCODE_PROBE_TIMEOUT_MS, windowsHide: true, shell }, (error) => {
+          if (!error) {
+            resolve(true);
+            return;
+          }
+          if (retryShim && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+            attempt(`${candidate}.cmd`, process.platform === 'win32', false);
+            return;
+          }
+          resolve(false);
+        });
+      } catch {
+        resolve(false);
+      }
+    };
+    attempt(command, false, true);
+  });
+
+/** OPENCODE_BIN (authoritative when set) → `opencode` on PATH → `~/.opencode/bin/opencode`; null when none responds. */
+const resolveOpencodeBin = async (): Promise<string | null> => {
+  const configured = process.env.OPENCODE_BIN?.trim();
+  // An explicit override is authoritative: a broken path fails soft instead of
+  // silently running a different binary than the user configured.
+  const candidates = configured
+    ? [configured]
+    : ['opencode', path.join(os.homedir(), '.opencode', 'bin', 'opencode')];
+  for (const candidate of candidates) {
+    if (candidate && await probeOpencodeBin(candidate)) return candidate;
+  }
+  return null;
+};
+
+const readOpencodeModelApi = (bin: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      ['api', 'get', '/api/model'],
+      { timeout: OPENCODE_API_TIMEOUT_MS, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout) => {
+        if (error) reject(error);
+        else resolve(String(stdout));
+      },
+    );
+  });
+
+/** `{ location, data: [...] }` → chat-only, deduped, provider/model-sorted model list. */
+const parseModelCatalog = (raw: string): ModelInfo[] => {
+  const parsed = JSON.parse(raw) as unknown;
+  const record = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
+  const data = Array.isArray(record.data) ? record.data : Array.isArray(parsed) ? parsed : [];
+  const byKey = new Map<string, ModelInfo>();
+  for (const entry of data) {
+    if (!entry || typeof entry !== 'object') continue;
+    const value = entry as Record<string, unknown>;
+    if (value.type !== 'chat') continue; // only chat models may drive persona subagents
+    const providerID = typeof value.providerID === 'string' ? value.providerID.trim() : '';
+    const modelID = typeof value.modelID === 'string' ? value.modelID.trim() : '';
+    if (!providerID || !modelID) continue;
+    const key = `${providerID}/${modelID}`;
+    if (byKey.has(key)) continue;
+    const variants = Array.isArray(value.variants)
+      ? [...new Set(value.variants.flatMap((variant) => {
+          if (!variant || typeof variant !== 'object') return [];
+          const id = (variant as Record<string, unknown>).id;
+          return typeof id === 'string' && id.trim() ? [id.trim()] : [];
+        }))]
+      : [];
+    const name = typeof value.name === 'string' && value.name.trim() ? value.name.trim() : modelID;
+    byKey.set(key, { providerID, modelID, name, variants });
+  }
+  return [...byKey.values()].sort((a, b) =>
+    a.providerID.localeCompare(b.providerID) || a.modelID.localeCompare(b.modelID));
+};
+
+let modelCache: { at: number; value: ModelCatalog } | null = null;
+let modelPending: Promise<ModelCatalog> | null = null;
+
+/** CLI model list with a ~60 s cache; concurrent callers share one fetch. Never rejects. */
+const fetchModelCatalog = async (): Promise<ModelCatalog> => {
+  if (modelCache && Date.now() - modelCache.at < MODEL_CACHE_MS) return modelCache.value;
+  if (modelPending) return modelPending;
+  const pending = (async (): Promise<ModelCatalog> => {
+    const fetchedAt = new Date().toISOString();
+    try {
+      const bin = await resolveOpencodeBin();
+      if (!bin) return { source: 'none', fetchedAt, models: [] };
+      const models = parseModelCatalog(await readOpencodeModelApi(bin));
+      if (models.length === 0) return { source: 'none', fetchedAt, models: [] };
+      return { source: 'opencode', fetchedAt, models };
+    } catch {
+      return { source: 'none', fetchedAt, models: [] };
+    }
+  })();
+  modelPending = pending;
+  try {
+    const value = await pending;
+    modelCache = { at: Date.now(), value };
+    return value;
+  } finally {
+    if (modelPending === pending) modelPending = null;
+  }
+};
+
+/** `provider/model#variant` → `provider/model`; availability ignores the variant. */
+const availabilityKey = (ref: string): string => {
+  const hash = ref.indexOf('#');
+  return hash > 0 ? ref.slice(0, hash) : ref;
+};
+
+const availabilityIndex = (catalog: ModelCatalog): Set<string> | null =>
+  catalog.source === 'opencode'
+    ? new Set(catalog.models.map((model) => `${model.providerID}/${model.modelID}`))
+    : null;
+
+const rungAvailability = (index: Set<string> | null, ref: string): boolean | null =>
+  index === null ? null : index.has(availabilityKey(ref));
+
+const collectChainsModels = (chains: ChainEntry[]): ChainsModelRef[] => {
+  const refs = new Map<string, ChainsModelRef>();
+  const add = (ref: unknown): void => {
+    if (typeof ref !== 'string') return;
+    const base = availabilityKey(ref);
+    const slash = base.indexOf('/');
+    if (slash <= 0 || slash === base.length - 1) return;
+    refs.set(base, { providerID: base.slice(0, slash), modelID: base.slice(slash + 1) });
+  };
+  for (const chain of chains) {
+    for (const ref of chain.default ?? []) add(ref);
+    for (const rungs of Object.values(chain.tiers ?? {})) for (const ref of rungs ?? []) add(ref);
+    for (const rungs of Object.values(chain.overlays ?? {})) for (const ref of rungs ?? []) add(ref);
+  }
+  return [...refs.values()].sort((a, b) =>
+    a.providerID.localeCompare(b.providerID) || a.modelID.localeCompare(b.modelID));
+};
+
+/** Configured refs from the installed chains.json (+ the bundled one) for the picker fallback. */
+const chainsModelsFor = async (projectDir: string | null): Promise<ChainsModelRef[]> => {
+  const chains: ChainEntry[] = [];
+  if (projectDir) {
+    try {
+      const parsed = parseChains(await fsp.readFile(path.join(projectDir, '.opencode', 'oh-my-openchamber', 'chains.json'), 'utf8'));
+      chains.push(...parsed.chains);
+    } catch {
+      // not installed
+    }
+  }
+  try {
+    chains.push(...parseChains(await fsp.readFile(path.join(BUNDLED_PACK_DIR, 'chains.json'), 'utf8')).chains);
+  } catch {
+    // bundled chains unreadable — the installed set still counts
+  }
+  return collectChainsModels(chains);
+};
+
+const decorateChains = (chains: ChainEntry[], available: Set<string> | null): ChainEntryState[] => {
+  const decorate = (rungs: string[] | null | undefined): ChainRungState[] | null =>
+    Array.isArray(rungs) ? rungs.map((ref) => ({ ref, available: rungAvailability(available, ref) })) : null;
+  return chains.map((chain) => ({
+    persona: chain.persona,
+    default: decorate(chain.default),
+    tiers: chain.tiers
+      ? Object.fromEntries(Object.entries(chain.tiers).map(([key, rungs]) => [key, decorate(rungs) ?? []]))
+      : null,
+    overlays: chain.overlays
+      ? Object.fromEntries(Object.entries(chain.overlays).map(([key, rungs]) => [key, decorate(rungs) ?? []]))
+      : null,
+  }));
+};
+
+/** Distinct configured refs (agent models + installed chain rungs) absent from the live list. */
+const unavailableConfiguredRefs = (
+  available: Set<string> | null,
+  agents: AgentEntry[],
+  chains: ChainEntry[],
+): string[] | null => {
+  if (available === null) return null;
+  const refs = new Set<string>();
+  for (const agent of agents) if (agent.model) refs.add(availabilityKey(agent.model));
+  for (const ref of collectChainsModels(chains).map((model) => `${model.providerID}/${model.modelID}`)) refs.add(ref);
+  return [...refs].filter((ref) => !available.has(ref)).sort();
+};
+
 const buildState = async (projectDir: string): Promise<StatePayload> => {
   const bundled = await bundledPack();
   const agentDigest = await bundledAgentDigest();
@@ -568,6 +790,8 @@ const buildState = async (projectDir: string): Promise<StatePayload> => {
   const { info: latestRelease } = await fetchLatestRelease();
   const ctx = await loadPackContext(projectDir);
   const codegraph = await codegraphReadiness(projectDir);
+  const catalog = await fetchModelCatalog(); // cached; never spawns on every /state
+  const available = availabilityIndex(catalog);
   const payload: StatePayload = {
     ok: true,
     projectDir,
@@ -577,6 +801,12 @@ const buildState = async (projectDir: string): Promise<StatePayload> => {
     chains: [],
     agents: [],
     reference: [],
+    modelAvailability: {
+      source: catalog.source,
+      fetchedAt: catalog.fetchedAt,
+      unavailableConfiguredCount: available === null ? null : 0,
+      unavailableConfiguredRefs: [],
+    },
     bundledPackVersion: bundled.version,
     installedPackVersion,
     packOutdated: installedPackVersion !== null
@@ -590,7 +820,7 @@ const buildState = async (projectDir: string): Promise<StatePayload> => {
   };
   if (!ctx) return payload;
   payload.packInstalled = true;
-  payload.chains = ctx.chains;
+  payload.chains = decorateChains(ctx.chains, available);
   payload.chainsDoc = ctx.chainsDoc;
 
   const agentsDir = path.join(projectDir, '.opencode', 'agents');
@@ -606,7 +836,13 @@ const buildState = async (projectDir: string): Promise<StatePayload> => {
     const id = file.slice(0, -3);
     agents.push(await buildAgentEntry(projectDir, id, ctx, bundled.version, agentDigest));
   }
+  for (const agent of agents) {
+    agent.modelAvailable = agent.model ? rungAvailability(available, agent.model) : null;
+  }
   payload.agents = agents;
+  const unavailableRefs = unavailableConfiguredRefs(available, agents, ctx.chains);
+  payload.modelAvailability.unavailableConfiguredCount = unavailableRefs === null ? null : unavailableRefs.length;
+  payload.modelAvailability.unavailableConfiguredRefs = unavailableRefs ?? [];
 
   // chains.json is documentation, not a constraint — only info-level hints here.
   const reference: ReferenceEntry[] = [];
@@ -1001,6 +1237,18 @@ const handleState = async (res: http.ServerResponse, projectDir: string): Promis
   send(res, 200, await buildState(projectDir));
 };
 
+/** Live model catalog for the panel picker; chainsModels keeps configured refs visible offline. */
+const handleModels = async (res: http.ServerResponse, projectDir: string | null): Promise<void> => {
+  const catalog = await fetchModelCatalog();
+  send(res, 200, {
+    ok: true,
+    source: catalog.source,
+    fetchedAt: catalog.fetchedAt,
+    models: catalog.models,
+    chainsModels: await chainsModelsFor(projectDir),
+  });
+};
+
 const handleRegenerate = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
   const generator = path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs');
   let output: { stdout: string; stderr: string; code: number | null };
@@ -1388,10 +1636,9 @@ const handleSetAgentModel = async (res: http.ServerResponse, projectDir: string,
   await fsp.writeFile(file, applyAgentModel(markdown, model), 'utf8');
   const ctx = await loadPackContext(projectDir);
   if (!ctx) throw new HttpError(500, 'chains.json disappeared while saving');
-  send(res, 200, {
-    ok: true,
-    agent: await buildAgentEntry(projectDir, agentId, ctx, (await bundledPack()).version, await bundledAgentDigest()),
-  });
+  const entry = await buildAgentEntry(projectDir, agentId, ctx, (await bundledPack()).version, await bundledAgentDigest());
+  entry.modelAvailable = entry.model ? rungAvailability(availabilityIndex(await fetchModelCatalog()), entry.model) : null;
+  send(res, 200, { ok: true, agent: entry });
 };
 
 const handleSetAgentBody = async (res: http.ServerResponse, projectDir: string, agentId: string, body: unknown): Promise<void> => {
@@ -1429,6 +1676,12 @@ const server = http.createServer(async (req, res) => {
     // The host polls GET /health to decide the service has become ready.
     if (url.pathname === '/health') {
       send(res, 200, { ok: true, startedAt: STARTED_AT, version: VERSION });
+      return;
+    }
+    if (url.pathname === '/models' && req.method === 'GET') {
+      const projectDirParam = url.searchParams.get('projectDir');
+      const projectDir = projectDirParam ? await absoluteDir(projectDirParam, 'projectDir') : null;
+      await handleModels(res, projectDir);
       return;
     }
     if (url.pathname === '/state' && req.method === 'GET') {

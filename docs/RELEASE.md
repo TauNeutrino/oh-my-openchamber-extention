@@ -42,7 +42,10 @@ Repo-1-Release per CI und released die **Extension** selbst (Tag `ext/vX.Y.Z`).
    Deaktivieren (`POST /deactivate`) entfernt Pack-Verzeichnis, pack-eigene
    Skills und alle Agentendateien (inkl. `conductor.md`; custom-Blöcke gehen
    verloren), ohne neu zu installieren; eigene User-Skills unter
-   `.opencode/skills/` bleiben erhalten.
+   `.opencode/skills/` bleiben erhalten. Die Modellauswahl im Panel nutzt die
+   OpenCode-Modellliste (`opencode api get /api/model`, nur Chat-Modelle);
+   konfigurierte, aber nicht verfügbare Modelle werden sofort markiert
+   (fail-soft neutral, wenn die Liste nicht abrufbar ist).
 
 Siehe auch: `AGENTS.md` in Repo 1 für die Pack-Release-Schritte
 (pack.json-Bump → Tag `pack/vX.Y.Z` → CI erzeugt Release + Manifest).

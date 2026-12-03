@@ -31,4 +31,7 @@ OpenChamber-Extension (Panel + Host-Service). **Keine eigene Pack-Doctrine** —
    Deaktivieren (`POST /deactivate`) entfernt Pack-Verzeichnis, pack-eigene
    Skills und alle Agentendateien (inkl. `conductor.md`; Modelle/custom-Blöcke
    gehen verloren), ohne neu zu installieren; eigene User-Skills unter
-   `.opencode/skills/` bleiben erhalten.
+   `.opencode/skills/` bleiben erhalten. Die Modellauswahl im Panel nutzt die
+   OpenCode-Modellliste (`opencode api get /api/model`, nur Chat-Modelle);
+   konfigurierte, aber nicht verfügbare Modelle werden sofort markiert
+   (fail-soft neutral, wenn die Liste nicht abrufbar ist).
