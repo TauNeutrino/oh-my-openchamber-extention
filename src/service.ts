@@ -157,6 +157,8 @@ type StatePayload = {
   latestRelease: ReleaseInfo | null;
   /** installedPackVersion is semver-older than latestRelease.version. */
   releaseNewer: boolean;
+  /** CodeGraph usability for this project: CLI on PATH and a `.codegraph/` index present. */
+  codegraph: { cli: boolean; indexed: boolean };
 };
 
 class HttpError extends Error {
@@ -459,11 +461,59 @@ const installedPackVersionOf = async (projectDir: string): Promise<string | null
   }
 };
 
+const CODEGRAPH_PROBE_TIMEOUT_MS = 3000;
+
+/**
+ * `codegraph --version` probe. Spawn ENOENT (not installed) and non-zero exits
+ * both mean "not usable"; on Windows the `.cmd` shim is tried once after ENOENT.
+ * Never rejects — detection failures degrade to false.
+ */
+const probeCodegraphCli = (): Promise<boolean> =>
+  new Promise((resolve) => {
+    const attempt = (command: string, shell: boolean, retryShim: boolean): void => {
+      try {
+        execFile(command, ['--version'], { timeout: CODEGRAPH_PROBE_TIMEOUT_MS, windowsHide: true, shell }, (error) => {
+          if (!error) {
+            resolve(true);
+            return;
+          }
+          if (retryShim && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+            attempt(`${command}.cmd`, process.platform === 'win32', false);
+            return;
+          }
+          resolve(false);
+        });
+      } catch {
+        resolve(false);
+      }
+    };
+    attempt('codegraph', false, true);
+  });
+
+const isCodegraphIndexed = async (projectDir: string): Promise<boolean> => {
+  try {
+    return (await fsp.stat(path.join(projectDir, '.codegraph'))).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/** Fail-soft readiness pair for the panel hint; a detection error is "not available". */
+const codegraphReadiness = async (projectDir: string): Promise<{ cli: boolean; indexed: boolean }> => {
+  try {
+    const [cli, indexed] = await Promise.all([probeCodegraphCli(), isCodegraphIndexed(projectDir)]);
+    return { cli, indexed };
+  } catch {
+    return { cli: false, indexed: false };
+  }
+};
+
 const buildState = async (projectDir: string): Promise<StatePayload> => {
   const bundled = await bundledPack();
   const installedPackVersion = await installedPackVersionOf(projectDir);
   const { info: latestRelease } = await fetchLatestRelease();
   const ctx = await loadPackContext(projectDir);
+  const codegraph = await codegraphReadiness(projectDir);
   const payload: StatePayload = {
     ok: true,
     projectDir,
@@ -482,6 +532,7 @@ const buildState = async (projectDir: string): Promise<StatePayload> => {
     releaseNewer: installedPackVersion !== null
       && latestRelease !== null
       && isSemverOlder(installedPackVersion, latestRelease.version),
+    codegraph,
   };
   if (!ctx) return payload;
   payload.packInstalled = true;

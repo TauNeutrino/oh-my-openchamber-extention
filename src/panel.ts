@@ -186,6 +186,7 @@ type ServiceState = {
   packOutdated: boolean;
   latestRelease: ReleaseInfo | null;
   releaseNewer: boolean;
+  codegraph: { cli: boolean; indexed: boolean };
 };
 
 type ReportCase = {
@@ -369,6 +370,7 @@ const STYLE = `
 .omoc-glyph.is-success { color:var(--_f-success); }
 .omoc-banner .omoc-code { font-size:11px; }
 
+.omoc-packbanner { display:flex; flex-direction:column; gap:6px; }
 .omoc-packbanner:empty { display:none; }
 .omoc-banner-action.is-primary {
   background:var(--_f-primary); color:var(--_f-primary-foreground);
@@ -769,6 +771,10 @@ const stateFromRaw = (raw: Record<string, unknown>): ServiceState => ({
       : null;
   })(),
   releaseNewer: raw.releaseNewer === true,
+  codegraph: (() => {
+    const value = raw.codegraph && typeof raw.codegraph === 'object' ? raw.codegraph as Record<string, unknown> : {};
+    return { cli: value.cli === true, indexed: value.indexed === true };
+  })(),
 });
 
 const readState = async (): Promise<ServiceState> =>
@@ -1067,6 +1073,29 @@ const buildBanner = (value: Banner): HTMLElement => {
   close.addEventListener('click', dismissBanner);
   node.append(close);
   return node;
+};
+
+/**
+ * Compact CodeGraph readiness line for the active project. The pack's seeker
+ * agent may use exactly one skill (`codegraph`), which shells out to the CLI
+ * and reads the project index — so both pieces are reported here.
+ */
+const buildCodegraphHint = (state: ServiceState): HTMLElement => {
+  const row = el('div', 'omoc-pack-ok');
+  if (!state.codegraph.cli) {
+    row.append(badge('warning', 'codegraph'), el('span', '',
+      'CodeGraph-CLI nicht im PATH gefunden — die codegraph-Skill des Seeker-Agents benötigt sie.'));
+    row.title = 'Die Skill startet `codegraph` aus dem PATH; ohne CLI ist sie für den Seeker-Agent nicht nutzbar.';
+    return row;
+  }
+  if (!state.codegraph.indexed) {
+    row.append(badge('info', 'codegraph'), el('span', '',
+      'Projekt hat noch keinen .codegraph/-Index — die Skill findet nichts zum Abfragen.'));
+    row.title = 'Die CLI ist installiert; der Projektordner enthält aber noch kein .codegraph/-Verzeichnis.';
+    return row;
+  }
+  row.append(badge('success', 'codegraph'), el('span', '', 'bereit (CLI + Projektindex)'));
+  return row;
 };
 
 /**
@@ -1612,8 +1641,13 @@ root.replaceChildren(panel);
 
 const paint = (): void => {
   bannerHost.replaceChildren(...(banner ? [buildBanner(banner)] : []));
-  const packBanner = appState.kind === 'ready' && activeTab === 'agents' ? buildPackBanner(appState.state) : null;
-  packBannerHost.replaceChildren(...(packBanner ? [packBanner] : []));
+  const packNodes: HTMLElement[] = [];
+  if (appState.kind === 'ready' && activeTab === 'agents') {
+    const packBanner = buildPackBanner(appState.state);
+    if (packBanner) packNodes.push(packBanner);
+    packNodes.push(buildCodegraphHint(appState.state));
+  }
+  packBannerHost.replaceChildren(...packNodes);
   tabAgents.setAttribute('aria-selected', String(activeTab === 'agents'));
   tabReport.setAttribute('aria-selected', String(activeTab === 'report'));
   tabAgents.classList.toggle('is-active', activeTab === 'agents');
