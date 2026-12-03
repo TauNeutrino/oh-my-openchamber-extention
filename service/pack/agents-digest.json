@@ -1,0 +1,15 @@
+{
+  "agents": {
+    "seeker": "b9930eba59e06297589fd1e700dc72363454a60f9026727c4e96f352d7f7e0f9",
+    "worker-quick": "c57e6c54945422c8987506194904b0c01444cc4788b740ccbb7988d4278baa32",
+    "worker-low": "6fc955e8a784f58d75d6435be365a14f50a863f8d2200ffcbaa89ce6f9358e75",
+    "worker-high": "ef228a8979550b688454bcd3873be015bf1dc109f7b8295685bbdc4036770a78",
+    "worker-deep": "c82774e4ca0a9ee3cabb51b5d32ba6314885594cf1c58f7ffc7dddcff66d094f",
+    "artist": "48651b5fcd80b6729485f647bc584869c9f0a531757d9a56acb6e676f2edbf49",
+    "writer": "a57495d9b8683006b110ec41bef3d0ef5a56dfac6104082c1ed2103fa6673bdb",
+    "academic": "b168cad49caa6f8ca4cbafdd406b4cd18281ea2b227dcfa4a86af5e2ca2983d7",
+    "architect": "77156a1aa72ad3424073451d94d8952f1d71f181d4579778d45c22667647de3c",
+    "inspector-plan-review": "b032ecefb97113db7a139a3b1528d57aa32f77fa9634f77b4e6411e72e709a06",
+    "inspector-execution-review": "4eca2288ba421572c585d3d0d34f95b3f9ee8306bcf771440cf137768cf39ec7"
+  }
+}

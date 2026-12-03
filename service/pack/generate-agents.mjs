@@ -20,9 +20,45 @@
 // Importable (`import { generateAgents } from "./generate-agents.mjs"`) and CLI:
 //   node generate-agents.mjs <projectDir>
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 
 const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** SHA-256 hex digest of a string. */
+const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+
+/**
+ * Derives the doctrine body of one agent file — heading + Core Directive +
+ * overlay excerpt + footer — exactly as generateAgents/refreshAgents write it.
+ * Single source for file generation AND per-agent doctrine digests
+ * (computeAgentDigests); keeping both on one function rules out drift.
+ */
+function derivedBodyFor(markdown, persona, variant, agentId) {
+  const sections = [];
+  const directive = extractSection(markdown, "Core Directive");
+  if (directive) {
+    sections.push(directive);
+  } else {
+    console.warn(`generate-agents: ${persona}.md has no "## Core Directive" section — section omitted from "${agentId}".`);
+  }
+  if (variant) {
+    const overlay = extractSection(markdown, `Overlay: ${variant}`);
+    if (overlay) {
+      sections.push(overlay);
+    } else {
+      console.warn(`generate-agents: ${persona}.md has no "## Overlay: ${variant}" section — section omitted from "${agentId}".`);
+    }
+  }
+  const personaTitle = persona.charAt(0).toUpperCase() + persona.slice(1);
+  const heading = variant ? `# ${personaTitle} [${variant}]` : `# ${personaTitle}`;
+  const footer = [
+    "---",
+    "",
+    "Task-specific briefing — route rationale, skills, and the return contract — is added by the conductor at dispatch time. This file is a thin, dispatchable excerpt of the persona doctrine; the full source remains `.opencode/oh-my-openchamber/personas/" + `${persona}.md` + "`.",
+  ].join("\n");
+  return [heading, "", sections.join("\n\n"), "", footer, ""].join("\n");
+}
 
 /**
  * Skill permissions baked into generated agent frontmatter (OpenCode V2 list
@@ -152,23 +188,7 @@ export function generateAgents(projectDir) {
     const model = chain[0];
 
     const markdown = readFileSync(join(packDir, "personas", personaFile), "utf8");
-    const sections = [];
-
-    const directive = extractSection(markdown, "Core Directive");
-    if (directive) {
-      sections.push(directive);
-    } else {
-      console.warn(`generate-agents: ${personaFile} has no "## Core Directive" section — section omitted from "${agentId}".`);
-    }
-
-    if (variant) {
-      const overlay = extractSection(markdown, `Overlay: ${variant}`);
-      if (overlay) {
-        sections.push(overlay);
-      } else {
-        console.warn(`generate-agents: ${personaFile} has no "## Overlay: ${variant}" section — section omitted from "${agentId}".`);
-      }
-    }
+    const body = derivedBodyFor(markdown, persona, variant, agentId);
 
     const frontmatter = [
       "---",
@@ -176,19 +196,12 @@ export function generateAgents(projectDir) {
       "mode: subagent",
       `model: ${JSON.stringify(model)}`,
       ...skillPermissionsYaml(agentId),
+      `doctrine-sha256: ${sha256(body)}`,
       ...(packVersion ? [`pack-version: ${packVersion}`] : []),
       "---",
     ].join("\n");
 
-    const personaTitle = persona.charAt(0).toUpperCase() + persona.slice(1);
-    const heading = variant ? `# ${personaTitle} [${variant}]` : `# ${personaTitle}`;
-    const footer = [
-      "---",
-      "",
-      "Task-specific briefing — route rationale, skills, and the return contract — is added by the conductor at dispatch time. This file is a thin, dispatchable excerpt of the persona doctrine; the full source remains `.opencode/oh-my-openchamber/personas/" + personaFile + "`.",
-    ].join("\n");
-
-    const content = [frontmatter, "", heading, "", sections.join("\n\n"), "", footer, ""].join("\n");
+    const content = [frontmatter, "", body].join("\n");
 
     writeFileSync(agentPath, content, "utf8");
     created.push(agentId);
@@ -267,30 +280,14 @@ export function refreshAgents(projectDir) {
     }
 
     const agentPath = join(agentsDir, `${agentId}.md`);
-    const spec = personas[persona];
-    const chain = (variant ? (spec.tiers?.[variant] ?? spec.overlays?.[variant]) : undefined)
-      ?? spec.default;
-    const model = Array.isArray(chain) && chain.length > 0 ? chain[0] : null;
-
-    const markdown = readFileSync(join(packDir, "personas", personaFile), "utf8");
-    const sections = [];
-    const directive = extractSection(markdown, "Core Directive");
-    if (directive) sections.push(directive);
-    if (variant) {
-      const overlay = extractSection(markdown, `Overlay: ${variant}`);
-      if (overlay) sections.push(overlay);
-    }
-    const personaTitle = persona.charAt(0).toUpperCase() + persona.slice(1);
-    const heading = variant ? `# ${personaTitle} [${variant}]` : `# ${personaTitle}`;
-    const footer = [
-      "---",
-      "",
-      "Task-specific briefing — route rationale, skills, and the return contract — is added by the conductor at dispatch time. This file is a thin, dispatchable excerpt of the persona doctrine; the full source remains `.opencode/oh-my-openchamber/personas/" + personaFile + "`.",
-    ].join("\n");
-    const derivedBody = [heading, "", sections.join("\n\n"), "", footer, ""].join("\n");
-
     if (!existsSync(agentPath)) {
-      if (!model) {
+      // Create path: same content rules as generateAgents (frontmatter with
+      // skill permissions + doctrine stamp), missing-file bootstrap only.
+      const specCreate = personas[persona];
+      const chainCreate = (variant ? (specCreate.tiers?.[variant] ?? specCreate.overlays?.[variant]) : undefined)
+        ?? specCreate.default;
+      const modelCreate = Array.isArray(chainCreate) && chainCreate.length > 0 ? chainCreate[0] : null;
+      if (!modelCreate) {
         console.warn(`generate-agents: no chain for route "${variant ? `${persona}/${variant}` : persona}" — agent "${agentId}" skipped.`);
         continue;
       }
@@ -298,12 +295,13 @@ export function refreshAgents(projectDir) {
         "---",
         `description: ${persona}${variant ? ` ${variant}` : ""} — oh-my-openchamber persona agent (model from chains.json rung at generation time)`,
         "mode: subagent",
-        `model: ${JSON.stringify(model)}`,
+        `model: ${JSON.stringify(modelCreate)}`,
         ...skillPermissionsYaml(agentId),
+        `doctrine-sha256: ${sha256(body)}`,
         ...(packVersion ? [`pack-version: ${packVersion}`] : []),
         "---",
       ].join("\n");
-      writeFileSync(agentPath, [frontmatter, "", derivedBody].join("\n"), "utf8");
+      writeFileSync(agentPath, [frontmatter, "", body].join("\n"), "utf8");
       created.push(agentId);
       continue;
     }
@@ -315,11 +313,18 @@ export function refreshAgents(projectDir) {
       continue;
     }
     const custom = extractCustomBlock(existing.body);
-    const fmLines = existing.frontmatter.split("\n").filter((l) => !/^pack-version:\s*/.test(l));
+
+    const markdown = readFileSync(join(packDir, "personas", personaFile), "utf8");
+    const body = derivedBodyFor(markdown, persona, variant, agentId);
+    // doctrine-sha256 is derived metadata like pack-version: refresh owns it
+    // (existing files keep everything else in their frontmatter verbatim).
+    const fmLines = existing.frontmatter.split("\n")
+      .filter((l) => !/^pack-version:\s*/.test(l) && !/^doctrine-sha256:\s*/.test(l));
+    fmLines.push(`doctrine-sha256: ${sha256(body)}`);
     if (packVersion) fmLines.push(`pack-version: ${packVersion}`);
     const nextBody = custom
-      ? [derivedBody.trimEnd(), "", custom, ""].join("\n")
-      : derivedBody;
+      ? [body.trimEnd(), "", custom, ""].join("\n")
+      : body;
     writeFileSync(agentPath, ["---", fmLines.join("\n"), "---", "", nextBody].join("\n"), "utf8");
     refreshed.push(agentId);
     if (custom) customPreserved.push(agentId);
@@ -327,7 +332,35 @@ export function refreshAgents(projectDir) {
   return { created, refreshed, customPreserved };
 }
 
+/**
+ * Per-agent doctrine digest for a pack directory (containing chains.json and
+ * personas/). The staleness contract for the oMoC Pack Manager: an installed
+ * agent is stale iff its stamped `doctrine-sha256` differs from the digest
+ * here. Shipped as agents-digest.json at the pack root.
+ */
+export function computeAgentDigests(packRoot) {
+  const chains = JSON.parse(readFileSync(join(packRoot, "chains.json"), "utf8"));
+  const personas = chains.personas ?? {};
+  const agents = {};
+  for (const { persona, variant } of deriveAgents(personas)) {
+    const personaFile = join(packRoot, "personas", `${persona}.md`);
+    if (!existsSync(personaFile)) continue;
+    const agentId = variant ? `${persona}-${variant}` : persona;
+    const body = derivedBodyFor(readFileSync(personaFile, "utf8"), persona, variant, agentId);
+    agents[agentId] = sha256(body);
+  }
+  return { agents };
+}
+
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("generate-agents.mjs")) {
+  const digestIdx = process.argv.indexOf("--digest");
+  if (digestIdx !== -1) {
+    const dir = process.argv[digestIdx + 1] && !process.argv[digestIdx + 1].startsWith("--")
+      ? process.argv[digestIdx + 1]
+      : ".";
+    process.stdout.write(JSON.stringify(computeAgentDigests(resolve(dir)), null, 2) + "\n");
+    process.exit(0);
+  }
   const projectDir = process.argv[2];
   const refresh = process.argv.includes("--refresh");
   if (!projectDir) {
