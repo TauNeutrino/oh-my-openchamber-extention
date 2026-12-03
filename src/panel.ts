@@ -10,6 +10,12 @@
 // SDK is not a dependency of this package, so the protocol subset used here is
 // implemented inline. Outside a host frame (static mock, direct file open) the
 // bridge degrades to plain fetch() against relative paths.
+//
+// Design (v0.2): the agent files under `.opencode/agents/` are the canonical,
+// self-managed source of truth. The USER edits agent models and prompt bodies
+// ONLY here (POST /set-agent-model, POST /set-agent-body); chains.json is
+// reference documentation. There is no drift: models that differ from
+// chains.json simply carry an info-level "nicht dokumentiert" badge.
 
 const CHANNEL = 'openchamber.sdk';
 const API_VERSION = 1;
@@ -147,11 +153,23 @@ type Chain = {
   overlays: Record<string, string[]> | null;
 };
 
-type AgentRow = { id: string; file: string; model: string | null };
+type AgentRow = {
+  id: string;
+  file: string;
+  model: string | null;
+  /** Info-level: the model is documented among the rungs of the persona's chain. */
+  inReference: boolean;
+  /** Characters of the prompt body (after the frontmatter closing `---`). */
+  bodyLength: number;
+  /** mtime approximation: the file was modified after chains.json. */
+  customized: boolean;
+  /** `pack-version:` frontmatter line of the agent file (null when absent). */
+  agentPackVersion: string | null;
+  /** agentPackVersion differs from the bundled pack version → "veraltet" badge. */
+  stale: boolean;
+};
 
-type DriftKind = 'model-drift' | 'missing-agent' | 'orphan-agent';
-
-type Drift = { kind: string; agentId: string; detail: string };
+type ReferenceEntry = { kind: 'missing-agent' | 'custom-agent'; agentId: string; detail: string };
 
 type ServiceState = {
   projectDir: string;
@@ -160,7 +178,10 @@ type ServiceState = {
   chainsDoc: string | null;
   chains: Chain[];
   agents: AgentRow[];
-  drift: Drift[];
+  reference: ReferenceEntry[];
+  bundledPackVersion: string | null;
+  installedPackVersion: string | null;
+  packOutdated: boolean;
 };
 
 type ReportCase = {
@@ -196,15 +217,32 @@ const errorDetail = (error: unknown): string => {
   return error instanceof Error ? error.message : String(error);
 };
 
-/** Ids the generator expects for one persona — derived exactly like generate-agents.mjs. */
-const expectedIdsFor = (chain: Chain): string[] => {
-  const ids: string[] = [];
-  const tiers = chain.tiers && typeof chain.tiers === 'object' ? chain.tiers : null;
-  const overlays = chain.overlays && typeof chain.overlays === 'object' ? chain.overlays : null;
-  if (chain.default?.length && !tiers && !overlays) ids.push(chain.persona);
-  if (tiers) for (const tier of Object.keys(tiers)) ids.push(`${chain.persona}-${tier}`);
-  if (overlays) for (const overlay of Object.keys(overlays)) ids.push(`${chain.persona}-${overlay}`);
-  return ids;
+/**
+ * Agents derived from chains, in generator order (tiers beat overlays beat the
+ * bare persona). Used for card ordering, the "not generated yet" hint and the
+ * reference model shown for missing agents.
+ */
+const derivedAgents = (chains: Chain[]): { id: string; model: string }[] => {
+  const list: { id: string; model: string }[] = [];
+  for (const chain of chains) {
+    const tiers = chain.tiers && typeof chain.tiers === 'object' ? chain.tiers : null;
+    const overlays = chain.overlays && typeof chain.overlays === 'object' ? chain.overlays : null;
+    if (tiers) {
+      for (const tier of Object.keys(tiers)) {
+        const first = (tiers[tier] ?? [])[0];
+        if (typeof first === 'string') list.push({ id: `${chain.persona}-${tier}`, model: first });
+      }
+    } else if (overlays) {
+      for (const overlay of Object.keys(overlays)) {
+        const first = (overlays[overlay] ?? [])[0];
+        if (typeof first === 'string') list.push({ id: `${chain.persona}-${overlay}`, model: first });
+      }
+    } else if (chain.default?.length) {
+      const first = chain.default[0];
+      if (typeof first === 'string') list.push({ id: chain.persona, model: first });
+    }
+  }
+  return list;
 };
 
 const chainGroupsFor = (chain: Chain): ChainGroup[] => {
@@ -223,12 +261,6 @@ const chainGroupsFor = (chain: Chain): ChainGroup[] => {
     }
   }
   return groups;
-};
-
-const DRIFT_LABEL: Record<string, string> = {
-  'model-drift': 'Modell-Drift',
-  'missing-agent': 'Fehlt',
-  'orphan-agent': 'Verwaist',
 };
 
 // ------------------------------------------------------------------- helpers
@@ -258,6 +290,8 @@ const trimTail = (text: string, max = 400): string => {
   const clean = text.trim();
   return clean.length > max ? `…${clean.slice(-max)}` : clean;
 };
+
+const fmtChars = (n: number): string => n.toLocaleString('de-DE');
 
 // --------------------------------------------------------------------- style
 
@@ -328,7 +362,28 @@ const STYLE = `
 .omoc-banner.is-error > .omoc-banner-title, .omoc-banner.is-error .omoc-glyph { color:var(--_f-destructive); }
 .omoc-banner.is-info > .omoc-banner-title, .omoc-banner.is-info .omoc-glyph { color:var(--_f-info); }
 .omoc-glyph { flex:none; font-weight:700; }
+.omoc-glyph.is-success { color:var(--_f-success); }
 .omoc-banner .omoc-code { font-size:11px; }
+
+.omoc-packbanner:empty { display:none; }
+.omoc-banner-action.is-primary {
+  background:var(--_f-primary); color:var(--_f-primary-foreground);
+  border-color:transparent; font-weight:600;
+}
+.omoc-banner-action.is-primary:hover:not(:disabled) { background:var(--_f-primary); filter:brightness(1.08); }
+.omoc-banner-action.is-primary:disabled { opacity:.55; cursor:default; }
+.omoc-banner-action.is-busy { position:relative; color:transparent !important; }
+.omoc-banner-action.is-busy.is-primary::after {
+  content:''; position:absolute; inset:0; margin:auto; width:12px; height:12px;
+  border:2px solid var(--_f-primary-foreground); border-right-color:transparent;
+  border-radius:50%; animation:omoc-spin .7s linear infinite;
+}
+.omoc-banner-action.is-busy:not(.is-primary)::after {
+  content:''; position:absolute; inset:0; margin:auto; width:10px; height:10px;
+  border:2px solid var(--_f-muted); border-right-color:transparent;
+  border-radius:50%; animation:omoc-spin .7s linear infinite;
+}
+.omoc-pack-ok { display:flex; gap:6px; align-items:center; font-size:11px; color:var(--_f-muted); }
 
 .omoc-tabs { display:flex; gap:2px; border-bottom:1px solid var(--_f-border); }
 .omoc-tab {
@@ -365,6 +420,12 @@ const STYLE = `
 }
 .omoc-btn-ghost:hover:not(:disabled) { color:var(--_f-fg); background:var(--_f-hover); }
 .omoc-btn-ghost:disabled { opacity:.55; cursor:default; }
+.omoc-btn-ghost.is-busy { position:relative; color:transparent !important; }
+.omoc-btn-ghost.is-busy::after {
+  content:''; position:absolute; inset:0; margin:auto; width:10px; height:10px;
+  border:2px solid var(--_f-muted); border-right-color:transparent;
+  border-radius:50%; animation:omoc-spin .7s linear infinite;
+}
 .omoc-hint { font-size:11px; color:var(--_f-muted); }
 
 .omoc-card {
@@ -375,9 +436,11 @@ const STYLE = `
   display:flex; align-items:baseline; gap:8px; padding:7px 10px;
   border-bottom:1px solid var(--_f-border);
 }
-.omoc-persona { font-weight:650; font-size:12.5px; }
+.omoc-agent-name { font-weight:650; font-size:12.5px; }
 .omoc-card-badges { margin-left:auto; display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end; }
-.omoc-card-body { padding:7px 10px 9px; display:flex; flex-direction:column; gap:7px; }
+.omoc-card-body { padding:8px 10px 10px; display:flex; flex-direction:column; gap:7px; }
+
+.omoc-agent-file { color:var(--_f-muted); font-size:10px; }
 
 .omoc-chain-group { display:flex; gap:6px; align-items:baseline; min-width:0; flex-wrap:wrap; }
 .omoc-chain-label {
@@ -392,32 +455,26 @@ const STYLE = `
 .omoc-arrow { color:var(--_f-muted); font-size:10px; }
 .omoc-rung.is-empty { color:var(--_f-muted); font-style:italic; }
 
-.omoc-rows { display:flex; flex-direction:column; }
-.omoc-row {
-  display:flex; align-items:center; gap:8px; padding:4px 0; min-width:0;
-  border-top:1px solid var(--_f-border);
+.omoc-model-row { display:flex; align-items:center; gap:8px; min-width:0; flex-wrap:wrap; }
+.omoc-model-label {
+  flex:none; font-size:10px; text-transform:uppercase; letter-spacing:.06em;
+  color:var(--_f-muted);
 }
-.omoc-row:first-child { border-top:0; }
-.omoc-agent { flex:none; font-size:12px; }
-.omoc-agent-file { color:var(--_f-muted); font-size:10px; margin-left:4px; }
-.omoc-model {
-  margin-left:auto; min-width:0; text-align:right; font-size:11px;
-  color:var(--_f-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+.omoc-model-value {
+  font-family:var(--_f-mono); font-size:12.5px; font-weight:650;
+  overflow-wrap:anywhere; min-width:0;
 }
-.omoc-model.is-missing { font-style:italic; }
-.omoc-row-detail { font-size:10.5px; color:var(--_f-muted); overflow-wrap:anywhere; padding:0 0 3px; }
-.omoc-row-detail.is-drift { color:var(--_f-warning); }
-.omoc-row-detail.is-missing { color:var(--_f-destructive); }
-
-.omoc-badge {
-  flex:none; display:inline-block; padding:1px 6px 2px; font-size:9.5px; font-weight:650;
-  letter-spacing:.03em; border-radius:999px; border:1px solid var(--_f-border);
-  color:var(--_f-muted); white-space:nowrap;
+.omoc-model-value.is-missing { font-weight:400; color:var(--_f-muted); font-style:italic; }
+.omoc-pencil {
+  flex:none; appearance:none; cursor:pointer; padding:2px 7px; font-size:11px;
+  border:1px solid var(--_f-border); border-radius:6px;
+  background:transparent; color:var(--_f-muted);
 }
-.omoc-badge.is-success { border-color:var(--_f-success); color:var(--_f-success); }
-.omoc-badge.is-warning { border-color:var(--_f-warning); color:var(--_f-warning); }
-.omoc-badge.is-error { border-color:var(--_f-destructive); color:var(--_f-destructive); }
-.omoc-badge.is-info { border-color:var(--_f-info); color:var(--_f-info); }
+.omoc-pencil:hover:not(:disabled) { color:var(--_f-fg); background:var(--_f-hover); }
+.omoc-pencil:disabled { opacity:.55; cursor:default; }
+.omoc-model-edit { display:flex; gap:5px; align-items:center; width:100%; min-width:0; flex-wrap:wrap; }
+.omoc-model-edit .omoc-input { flex:1 1 200px; font-family:var(--_f-mono); }
+.omoc-model-hint { font-size:10.5px; color:var(--_f-muted); overflow-wrap:anywhere; }
 
 .omoc-details { border:0; padding:0; margin:0; }
 .omoc-details > summary {
@@ -429,6 +486,30 @@ const STYLE = `
   overflow-wrap:anywhere; color:var(--_f-muted);
   background:var(--_f-hover); border-radius:6px; max-height:180px; overflow-y:auto;
 }
+
+.omoc-body-editor { display:flex; flex-direction:column; gap:6px; margin-top:6px; }
+.omoc-textarea {
+  width:100%; min-height:230px; resize:vertical; padding:8px 9px;
+  font-family:var(--_f-mono); font-size:11px; line-height:1.55;
+  color:var(--_f-fg); background:var(--_f-hover);
+  border:1px solid var(--_f-border); border-radius:var(--_f-radius);
+}
+.omoc-textarea:disabled { opacity:.55; }
+.omoc-textarea::placeholder { color:var(--_f-muted); }
+.omoc-body-actions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.omoc-charcount { font-size:10px; color:var(--_f-muted); font-variant-numeric:tabular-nums; }
+.omoc-ref-chain { display:flex; flex-direction:column; gap:5px; padding:7px 8px; background:var(--_f-hover); border-radius:6px; }
+.omoc-ref-persona { font-size:11px; font-weight:650; }
+
+.omoc-badge {
+  flex:none; display:inline-block; padding:1px 6px 2px; font-size:9.5px; font-weight:650;
+  letter-spacing:.03em; border-radius:999px; border:1px solid var(--_f-border);
+  color:var(--_f-muted); white-space:nowrap;
+}
+.omoc-badge.is-success { border-color:var(--_f-success); color:var(--_f-success); }
+.omoc-badge.is-warning { border-color:var(--_f-warning); color:var(--_f-warning); }
+.omoc-badge.is-error { border-color:var(--_f-destructive); color:var(--_f-destructive); }
+.omoc-badge.is-info { border-color:var(--_f-info); color:var(--_f-info); }
 
 .omoc-skeleton { display:flex; flex-direction:column; gap:8px; }
 .omoc-skeleton-item {
@@ -515,6 +596,7 @@ const PROJECT_DIR_KEY = 'omoc.projectDir';
 const PACK_DIR_KEY = 'omoc.packDir';
 const DEFAULT_PROJECT_DIR = '/home/dev/coding/omoc-testing';
 const DEFAULT_PACK_DIR = '/home/dev/coding/openchamber-orchestration';
+const MAX_BODY_LENGTH = 100_000;
 
 const root = document.querySelector('#app');
 if (!root) throw new Error('missing #app');
@@ -563,11 +645,22 @@ let packDir = store.get(PACK_DIR_KEY) ?? DEFAULT_PACK_DIR;
 
 let appState: AppState = { kind: 'connecting' };
 let reportState: ReportState = { kind: 'unloaded' };
-let activeTab: 'chains' | 'report' = 'chains';
+let activeTab: 'agents' | 'report' = 'agents';
 let banner: Banner | null = null;
 let bannerTimer: ReturnType<typeof setTimeout> | null = null;
 let regenerating = false;
 let inputsDirty = false;
+
+// Ephemeral editing state — read by paint(), written by the card builders.
+// modelEdit: the agent whose model row is an inline editor (null = display).
+let modelEdit: { id: string; value: string; busy: boolean } | null = null;
+// Body editor bookkeeping per agent id: open editors survive repaints, drafts
+// live in a map so a repaint never loses typed text.
+const bodyOpen = new Set<string>();
+const bodyDraft = new Map<string, string>();
+const bodyCache = new Map<string, string>();
+const bodyLoading = new Set<string>();
+const bodySaving = new Set<string>();
 
 // Serialized /state loads: a change while one is in flight re-runs afterwards,
 // and only the latest issued load may paint.
@@ -605,6 +698,12 @@ const dismissBanner = (): void => {
   paint();
 };
 
+const clearEditorCaches = (): void => {
+  bodyDraft.clear();
+  bodyCache.clear();
+  bodyLoading.clear();
+};
+
 // ------------------------------------------------------------------ fetching
 
 const serviceRequest = async (
@@ -630,23 +729,38 @@ const serviceRequest = async (
   return parsed;
 };
 
-const readState = async (): Promise<ServiceState> => {
-  const raw = await serviceRequest('GET', '/state', { query: { projectDir } }) as Record<string, unknown>;
-  const chains = Array.isArray(raw.chains) ? raw.chains as Chain[] : [];
-  const agents = Array.isArray(raw.agents) ? raw.agents as AgentRow[] : [];
-  const drift = Array.isArray(raw.drift)
-    ? (raw.drift as Drift[]).filter((entry) => entry && typeof entry.kind === 'string' && typeof entry.agentId === 'string')
-    : [];
+const asAgentRow = (raw: unknown): AgentRow | null => {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.id !== 'string' || typeof value.file !== 'string') return null;
   return {
-    projectDir: typeof raw.projectDir === 'string' ? raw.projectDir : projectDir,
-    packInstalled: raw.packInstalled === true,
-    generator: typeof raw.generator === 'string' ? raw.generator : null,
-    chainsDoc: typeof raw.chainsDoc === 'string' ? raw.chainsDoc : null,
-    chains,
-    agents,
-    drift,
+    id: value.id,
+    file: value.file,
+    model: typeof value.model === 'string' && value.model ? value.model : null,
+    inReference: value.inReference === true,
+    bodyLength: typeof value.bodyLength === 'number' && Number.isFinite(value.bodyLength) ? value.bodyLength : 0,
+    customized: value.customized === true,
+    agentPackVersion: typeof value.agentPackVersion === 'string' && value.agentPackVersion ? value.agentPackVersion : null,
+    stale: value.stale === true,
   };
 };
+
+const stateFromRaw = (raw: Record<string, unknown>): ServiceState => ({
+  projectDir: typeof raw.projectDir === 'string' ? raw.projectDir : projectDir,
+  packInstalled: raw.packInstalled === true,
+  generator: typeof raw.generator === 'string' ? raw.generator : null,
+  chainsDoc: typeof raw.chainsDoc === 'string' ? raw.chainsDoc : null,
+  chains: Array.isArray(raw.chains) ? raw.chains as Chain[] : [],
+  agents: (Array.isArray(raw.agents) ? raw.agents : []).map(asAgentRow).filter((entry): entry is AgentRow => entry !== null),
+  reference: (Array.isArray(raw.reference) ? raw.reference as ReferenceEntry[] : [])
+    .filter((entry) => entry && typeof entry.kind === 'string' && typeof entry.agentId === 'string'),
+  bundledPackVersion: typeof raw.bundledPackVersion === 'string' && raw.bundledPackVersion ? raw.bundledPackVersion : null,
+  installedPackVersion: typeof raw.installedPackVersion === 'string' && raw.installedPackVersion ? raw.installedPackVersion : null,
+  packOutdated: raw.packOutdated === true,
+});
+
+const readState = async (): Promise<ServiceState> =>
+  stateFromRaw(await serviceRequest('GET', '/state', { query: { projectDir } }) as Record<string, unknown>);
 
 const checkServiceAlive = async (): Promise<boolean> => {
   try {
@@ -716,8 +830,101 @@ const applyDirs = (): void => {
   packDir = (inputPack.value.trim() || DEFAULT_PACK_DIR);
   store.set(PROJECT_DIR_KEY, projectDir);
   store.set(PACK_DIR_KEY, packDir);
+  modelEdit = null;
+  bodyOpen.clear();
+  clearEditorCaches();
   void loadState();
   if (reportState.kind !== 'unloaded') void loadReport();
+};
+
+// -------------------------------------------------------------- user actions
+
+/** Replaces one agent entry in the current state (used after a successful save). */
+const mergeAgent = (entry: AgentRow): void => {
+  if (appState.kind !== 'ready') return;
+  const agents = appState.state.agents;
+  const index = agents.findIndex((agent) => agent.id === entry.id);
+  if (index === -1) agents.push(entry);
+  else agents[index] = entry;
+};
+
+const fetchAgentBody = async (id: string): Promise<void> => {
+  if (bodyCache.has(id) || bodyLoading.has(id)) return;
+  bodyLoading.add(id);
+  paint();
+  try {
+    const raw = await serviceRequest('GET', '/agent-body', { query: { projectDir, agentId: id } }) as Record<string, unknown>;
+    if (typeof raw.body === 'string') bodyCache.set(id, raw.body);
+  } catch (error) {
+    bodyCache.set(id, '');
+    showBanner({ tone: 'error', title: `Prompt von ${id} konnte nicht geladen werden`, detail: errorDetail(error) });
+    paint();
+    return;
+  } finally {
+    bodyLoading.delete(id);
+  }
+  paint();
+};
+
+const saveAgentBody = async (id: string, value: string): Promise<void> => {
+  if (bodySaving.has(id)) return;
+  if (value.trim().length === 0) {
+    showBanner({ tone: 'error', title: 'Prompt ist leer', detail: 'Der Prompt-Text darf nicht leer sein.' });
+    return;
+  }
+  if (value.length > MAX_BODY_LENGTH) {
+    showBanner({ tone: 'error', title: 'Prompt zu lang', detail: `${fmtChars(value.length)} Zeichen — erlaubt sind ${fmtChars(MAX_BODY_LENGTH)}.` });
+    return;
+  }
+  bodySaving.add(id);
+  bodyDraft.set(id, value); // keep the typed text alive across the repaint
+  paint();
+  try {
+    const raw = await serviceRequest('POST', '/set-agent-body', { body: { projectDir, agentId: id, body: value } }) as Record<string, unknown>;
+    bodySaving.delete(id);
+    bodyCache.set(id, value);
+    bodyDraft.delete(id);
+    const agent = appState.kind === 'ready' ? appState.state.agents.find((entry) => entry.id === id) : undefined;
+    if (agent) {
+      mergeAgent({ ...agent, bodyLength: typeof raw.bodyLength === 'number' ? raw.bodyLength : value.length, customized: true });
+    }
+    showBanner({ tone: 'success', title: `Prompt von ${id} gespeichert` }, 4_000);
+    paint();
+  } catch (error) {
+    bodySaving.delete(id);
+    showBanner({ tone: 'error', title: `Prompt von ${id} konnte nicht gespeichert werden`, detail: errorDetail(error) });
+    paint();
+  }
+};
+
+const saveAgentModel = async (id: string, value: string): Promise<void> => {
+  if (modelEdit?.busy) return;
+  const trimmed = value.trim();
+  const MODEL_RE = /^[\w.-]+\/[\w.-]+(#\w+)?$/;
+  if (!MODEL_RE.test(trimmed)) {
+    showBanner({
+      tone: 'error',
+      title: 'Ungültiges Modell',
+      detail: 'Format: provider/model[#variant], z. B. opencode-go/glm-5.3-flash#high',
+    });
+    return;
+  }
+  modelEdit = { id, value: trimmed, busy: true };
+  paint();
+  try {
+    const raw = await serviceRequest('POST', '/set-agent-model', { body: { projectDir, agentId: id, model: trimmed } }) as Record<string, unknown>;
+    const entry = asAgentRow(raw.agent);
+    if (!entry) throw new Error('Der Dienst lieferte keinen aktualisierten Agenten.');
+    mergeAgent(entry);
+    modelEdit = null;
+    showBanner({ tone: 'success', title: `Modell von ${id} gespeichert`, detail: trimmed }, 4_000);
+    paint();
+  } catch (error) {
+    // Revert: close the editor and fall back to the previously stored model.
+    modelEdit = null;
+    showBanner({ tone: 'error', title: `Modell von ${id} konnte nicht gespeichert werden`, detail: errorDetail(error) });
+    paint();
+  }
 };
 
 // --------------------------------------------------------------- regenerate
@@ -725,35 +932,24 @@ const applyDirs = (): void => {
 const runRegenerate = async (): Promise<void> => {
   if (regenerating) return;
   regenerating = true;
-  appState = appState.kind === 'ready' ? appState : { kind: 'loading' };
   paint();
   try {
     const raw = await serviceRequest('POST', '/regenerate', { body: { projectDir } }) as Record<string, unknown>;
     const output = (raw.output ?? {}) as { stdout?: unknown; stderr?: unknown; code?: unknown };
-    const stdout = typeof output.stdout === 'string' ? output.stdout : '';
     const stderr = typeof output.stderr === 'string' ? output.stderr : '';
     const code = typeof output.code === 'number' ? output.code : 0;
-    const state: ServiceState = {
-      projectDir: typeof raw.projectDir === 'string' ? raw.projectDir : projectDir,
-      packInstalled: raw.packInstalled === true,
-      generator: typeof raw.generator === 'string' ? raw.generator : null,
-      chainsDoc: typeof raw.chainsDoc === 'string' ? raw.chainsDoc : null,
-      chains: Array.isArray(raw.chains) ? raw.chains as Chain[] : [],
-      agents: Array.isArray(raw.agents) ? raw.agents as AgentRow[] : [],
-      drift: Array.isArray(raw.drift)
-        ? (raw.drift as Drift[]).filter((entry) => entry && typeof entry.kind === 'string' && typeof entry.agentId === 'string')
-        : [],
-    };
-    appState = { kind: 'ready', state };
+    appState = { kind: 'ready', state: stateFromRaw(raw) };
+    const state = (appState as { kind: 'ready'; state: ServiceState }).state;
     const warning = code !== 0 || stderr.trim().length > 0;
     showBanner({
       tone: warning ? 'warning' : 'success',
-      title: warning ? 'Generierung beendet, mit Ausgabe' : 'Agenten neu generiert',
+      title: warning ? 'Generierung beendet, mit Ausgabe' : 'Fehlende Agents erzeugt',
       detail: [
-        `${state.agents.length} Agenten · ${state.drift.length} Drift-Befund${state.drift.length === 1 ? '' : 'e'}`,
-        stderr.trim() ? `stderr: ${trimTail(stderr)}` : stdout.trim() && code !== 0 ? `stdout: ${trimTail(stdout)}` : '',
+        `${state.agents.length} Agenten · ${state.reference.length} Referenz-Hinweis${state.reference.length === 1 ? '' : 'e'}`,
+        stderr.trim() ? `stderr: ${trimTail(stderr)}` : '',
       ].filter(Boolean).join('\n') || undefined,
     }, 12_000);
+    paint();
   } catch (error) {
     showBanner({
       tone: 'error',
@@ -766,10 +962,62 @@ const runRegenerate = async (): Promise<void> => {
   }
 };
 
+// ------------------------------------------------------------ pack activate/update
+
+let packBusy: 'activate' | 'update' | null = null;
+
+/** Summarises an activate/update response for the feedback banner. */
+const packOutputDetail = (raw: Record<string, unknown>): string | undefined => {
+  const output = (raw.output ?? {}) as { steps?: unknown; stdout?: unknown; stderr?: unknown; code?: unknown };
+  const steps = Array.isArray(output.steps) ? output.steps.filter((s): s is string => typeof s === 'string') : [];
+  const stdout = typeof output.stdout === 'string' ? output.stdout : '';
+  const stderr = typeof output.stderr === 'string' ? output.stderr : '';
+  const code = typeof output.code === 'number' ? output.code : 0;
+  const parts = [steps.join(' · '), stdout.trim() ? trimTail(stdout, 240) : ''];
+  if (stderr.trim() || code !== 0) parts.push(`stderr: ${trimTail(stderr)}`);
+  return parts.filter(Boolean).join('\n') || undefined;
+};
+
+const runPackActivate = async (): Promise<void> => {
+  if (packBusy) return;
+  packBusy = 'activate';
+  paint();
+  try {
+    const raw = await serviceRequest('POST', '/activate', { body: { projectDir } }) as Record<string, unknown>;
+    appState = { kind: 'ready', state: stateFromRaw(raw) };
+    clearEditorCaches();
+    showBanner({ tone: 'success', title: 'Pack aktiviert', detail: packOutputDetail(raw) }, 10_000);
+    paint();
+  } catch (error) {
+    showBanner({ tone: 'error', title: 'Aktivierung fehlgeschlagen', detail: errorDetail(error) });
+  } finally {
+    packBusy = null;
+    paint();
+  }
+};
+
+const runPackUpdate = async (): Promise<void> => {
+  if (packBusy) return;
+  packBusy = 'update';
+  paint();
+  try {
+    const raw = await serviceRequest('POST', '/update-pack', { body: { projectDir } }) as Record<string, unknown>;
+    appState = { kind: 'ready', state: stateFromRaw(raw) };
+    clearEditorCaches();
+    showBanner({ tone: 'success', title: 'Pack aktualisiert', detail: packOutputDetail(raw) }, 10_000);
+    paint();
+  } catch (error) {
+    showBanner({ tone: 'error', title: 'Aktualisierung fehlgeschlagen', detail: errorDetail(error) });
+  } finally {
+    packBusy = null;
+    paint();
+  }
+};
+
 // -------------------------------------------------------------- dom builders
 
-const badge = (tone: Tone, label: string, title?: string): HTMLElement => {
-  const node = el('span', `omoc-badge is-${tone}`, label);
+const badge = (tone: Tone | 'neutral', label: string, title?: string): HTMLElement => {
+  const node = el('span', `omoc-badge${tone === 'neutral' ? '' : ` is-${tone}`}`, label);
   if (title) node.title = title;
   return node;
 };
@@ -800,6 +1048,51 @@ const buildBanner = (value: Banner): HTMLElement => {
   return node;
 };
 
+/**
+ * Persistent pack state banner (above the tabs). Drives the extension's role
+ * as distribution vehicle: activate when missing, update when outdated,
+ * subtle confirmation when fresh.
+ */
+const buildPackBanner = (state: ServiceState): HTMLElement | null => {
+  const bundled = state.bundledPackVersion;
+  if (!state.installedPackVersion) {
+    const node = el('div', 'omoc-banner is-info');
+    node.setAttribute('role', 'status');
+    node.append(el('span', 'omoc-glyph', 'i'));
+    const body = el('div', 'omoc-banner-body');
+    body.append(el('div', 'omoc-banner-title', 'Pack nicht installiert'));
+    body.append(el('div', 'omoc-banner-text',
+      `In ${state.projectDir || projectDir} ist oh-my-openchamber nicht installiert. Die Extension bringt das Pack mit (v${bundled ?? '?'}).`));
+    const action = el('button', `omoc-banner-action is-primary${packBusy === 'activate' ? ' is-busy' : ''}`, 'Pack aktivieren');
+    action.type = 'button';
+    action.disabled = packBusy !== null || !projectDir.trim();
+    action.addEventListener('click', () => void runPackActivate());
+    body.append(action);
+    node.append(body);
+    return node;
+  }
+  if (state.packOutdated) {
+    const node = el('div', 'omoc-banner is-warning');
+    node.setAttribute('role', 'status');
+    node.append(el('span', 'omoc-glyph', '!'));
+    const body = el('div', 'omoc-banner-body');
+    body.append(el('div', 'omoc-banner-title',
+      `Pack veraltet (installiert ${state.installedPackVersion} → verfügbar ${bundled ?? '?'})`));
+    body.append(el('div', 'omoc-banner-text',
+      'Aktualisieren überschreibt Pack-Ressourcen und frischt die Agent-Doctrine auf — Modelle, chains.json und <!-- custom:begin -->-Blöcke bleiben erhalten.'));
+    const action = el('button', `omoc-banner-action is-primary${packBusy === 'update' ? ' is-busy' : ''}`, 'Pack aktualisieren');
+    action.type = 'button';
+    action.disabled = packBusy !== null || !projectDir.trim();
+    action.addEventListener('click', () => void runPackUpdate());
+    body.append(action);
+    node.append(body);
+    return node;
+  }
+  const ok = el('div', 'omoc-pack-ok');
+  ok.append(el('span', 'omoc-glyph is-success', '✓'), el('span', '', `oh-my-openchamber v${bundled ?? '?'} aktuell`));
+  return ok;
+};
+
 const buildRungs = (group: ChainGroup): HTMLElement => {
   const wrap = el('div', 'omoc-chain-group');
   if (group.label) wrap.append(el('span', 'omoc-chain-label', group.label));
@@ -818,125 +1111,185 @@ const buildRungs = (group: ChainGroup): HTMLElement => {
   return wrap;
 };
 
-const buildPersonaCard = (chain: Chain, state: ServiceState): HTMLElement => {
-  const expected = expectedIdsFor(chain);
-  const agentsById = new Map(state.agents.map((agent) => [agent.id, agent]));
-  const driftByAgent = new Map<string, Drift[]>();
-  for (const entry of state.drift) {
-    if (entry.kind === 'orphan-agent') continue;
-    if (!expected.includes(entry.agentId)) continue;
-    const list = driftByAgent.get(entry.agentId) ?? [];
-    list.push(entry);
-    driftByAgent.set(entry.agentId, list);
-  }
+// ---------------------------------------------------------------- agent card
+
+/**
+ * One card per agent. The model is the prominent element and editable inline;
+ * chains.json only contributes reference information (badges, expected model
+ * for agents that were never generated).
+ */
+const buildAgentCard = (agentId: string, state: ServiceState, expected: Map<string, string>): HTMLElement => {
+  const agent = state.agents.find((entry) => entry.id === agentId) ?? null;
+  const derived = expected.has(agentId);
+  const isConductor = agentId === 'conductor';
+  const isMissing = derived && !agent;
+  const isCustom = !derived && !isConductor;
 
   const card = el('div', 'omoc-card');
   const head = el('div', 'omoc-card-head');
-  head.append(el('span', 'omoc-persona', chain.persona));
+  const nameWrap = el('span', 'omoc-agent-name');
+  nameWrap.append(document.createTextNode(agentId));
+  if (agent?.file) nameWrap.append(el('span', 'omoc-agent-file', ` ${agent.file}`));
+  head.append(nameWrap);
+  const badges = el('span', 'omoc-card-badges');
+  if (isMissing) {
+    badges.append(badge('info', 'noch nicht erzeugt', 'Erwarteter Persona-Agent aus chains.json — die Datei existiert noch nicht.'));
+  } else if (isCustom) {
+    badges.append(badge('info', 'custom', 'Nicht aus chains.json ableitbar — eigener Agent.'));
+  }
+  if (agent && !isConductor && !agent.inReference) {
+    badges.append(badge('info', 'nicht dokumentiert', 'Modell ist in chains.json nicht dokumentiert (nur Referenz-Info).'));
+  }
+  if (agent?.customized) {
+    badges.append(badge('neutral', 'angepasst', 'Datei nach der Pack-Installation geändert (mtime-Vergleich mit chains.json — Approximation).'));
+  }
+  if (agent?.stale) {
+    badges.append(badge('warning', 'veraltet',
+      `Agent-Version ${agent.agentPackVersion ?? '?'} ≠ Pack ${state.bundledPackVersion ?? '?'} — Doctrine-Inhalte via „Agents aktualisieren“ auffrischen (Modell bleibt erhalten).`));
+  }
+  if (isConductor) {
+    badges.append(badge('neutral', 'Host', 'conductor.md wird vom Host verwaltet.'));
+  }
+  if (badges.childElementCount > 0) head.append(badges);
   card.append(head);
 
   const body = el('div', 'omoc-card-body');
-  for (const group of chainGroupsFor(chain)) body.append(buildRungs(group));
-  if (chainGroupsFor(chain).length === 0) body.append(buildRungs({ label: null, rungs: [] }));
 
-  const rows = el('div', 'omoc-rows');
-  if (expected.length === 0) {
-    rows.append(el('div', 'omoc-row-detail', 'Keine erwarteten Agenten (keine Rungs definiert).'));
+  // --- model row (prominent, inline-editable) ---
+  const modelRow = el('div', 'omoc-model-row');
+  if (isMissing) {
+    modelRow.append(el('span', 'omoc-model-label', 'Modell (Referenz)'));
+    const expectedModel = expected.get(agentId) ?? '';
+    const value = el('span', 'omoc-model-value is-missing', expectedModel || '—');
+    value.title = `Erster Rung der Kette in chains.json: ${expectedModel}`;
+    modelRow.append(value);
+    modelRow.append(el('span', 'omoc-model-hint', 'Agentendatei fehlt — entsteht beim „Fehlende Agents erzeugen“.'));
+  } else if (modelEdit && modelEdit.id === agentId) {
+    const edit = el('div', 'omoc-model-edit');
+    const input = el('input', 'omoc-input omoc-code') as HTMLInputElement;
+    input.type = 'text';
+    input.value = modelEdit.value;
+    input.spellcheck = false;
+    input.placeholder = 'provider/model[#variant]';
+    input.setAttribute('aria-label', `Modell für ${agentId}`);
+    input.disabled = modelEdit.busy;
+    const save = el('button', `omoc-btn${modelEdit.busy ? ' is-busy' : ''}`, 'Speichern') as HTMLButtonElement;
+    save.type = 'button';
+    save.disabled = modelEdit.busy;
+    const cancel = el('button', 'omoc-btn-ghost', 'Abbrechen') as HTMLButtonElement;
+    cancel.type = 'button';
+    cancel.disabled = modelEdit.busy;
+    save.addEventListener('click', () => void saveAgentModel(agentId, input.value));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        void saveAgentModel(agentId, input.value);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        modelEdit = null;
+        paint();
+      }
+    });
+    cancel.addEventListener('click', () => {
+      modelEdit = null;
+      paint();
+    });
+    edit.append(input, save, cancel);
+    modelRow.append(edit);
+  } else if (agent) {
+    modelRow.append(el('span', 'omoc-model-label', 'Modell'));
+    const model = agent.model;
+    const value = el('span', `omoc-model-value${model ? '' : ' is-missing'}`, model ? model : 'kein Modell gesetzt');
+    if (model) value.title = model;
+    modelRow.append(value);
+    const pencil = el('button', 'omoc-pencil', '✎ Modell') as HTMLButtonElement;
+    pencil.type = 'button';
+    pencil.setAttribute('aria-label', `Modell von ${agentId} bearbeiten`);
+    pencil.addEventListener('click', () => {
+      modelEdit = { id: agentId, value: model ?? '', busy: false };
+      paint();
+    });
+    modelRow.append(pencil);
+    if (!agent.inReference && !isConductor) {
+      modelRow.append(el('span', 'omoc-model-hint', 'Modell steht nicht in chains.json — erlaubt, nur ein Hinweis.'));
+    }
   }
-  for (const id of expected) {
-    const agent = agentsById.get(id);
-    const drifts = driftByAgent.get(id) ?? [];
-    const missing = drifts.some((entry) => entry.kind === 'missing-agent');
-    const row = el('div', 'omoc-row');
-    const name = el('span', 'omoc-agent');
-    name.append(document.createTextNode(id));
-    if (agent?.file) name.append(el('span', 'omoc-agent-file', agent.file));
-    row.append(name);
-    if (missing) {
-      row.append(el('span', 'omoc-model is-missing', 'Agentendatei fehlt'));
-    } else {
-      const model = el('span', 'omoc-model', agent?.model ? shortModel(agent.model) : 'kein Modell gesetzt');
-      if (agent?.model) model.title = agent.model;
-      row.append(model);
-    }
-    const badges = el('span', 'omoc-card-badges');
-    for (const entry of drifts) {
-      badges.append(badge(
-        entry.kind === 'model-drift' ? 'warning' : 'error',
-        DRIFT_LABEL[entry.kind] ?? entry.kind,
-        entry.detail ?? '',
-      ));
-    }
-    if (badges.childElementCount > 0) row.append(badges);
-    rows.append(row);
-    const detail = drifts[0]?.detail;
-    if (detail) {
-      const tone = missing ? 'is-missing' : 'is-drift';
-      rows.append(el('div', `omoc-row-detail ${tone}`, detail));
-    }
+  body.append(modelRow);
+
+  // --- prompt body editor (expandable) ---
+  if (agent) {
+    const details = el('details', 'omoc-details');
+    if (bodyOpen.has(agentId)) details.open = true;
+    const summary = el('summary', '', `Prompt bearbeiten · ${fmtChars(agent.bodyLength)} Zeichen`);
+    details.append(summary);
+
+    const editor = el('div', 'omoc-body-editor');
+    const textarea = el('textarea', 'omoc-textarea omoc-code') as HTMLTextAreaElement;
+    textarea.spellcheck = false;
+    textarea.maxLength = MAX_BODY_LENGTH;
+    textarea.setAttribute('aria-label', `Prompt von ${agentId}`);
+    const saving = bodySaving.has(agentId);
+    const loading = bodyLoading.has(agentId) && !bodyCache.has(agentId);
+    textarea.value = bodyDraft.get(agentId) ?? bodyCache.get(agentId) ?? '';
+    if (loading) textarea.placeholder = 'Lade Prompt …';
+    textarea.disabled = saving;
+    textarea.addEventListener('input', () => {
+      bodyDraft.set(agentId, textarea.value);
+      count.textContent = `${fmtChars(textarea.value.length)} / ${fmtChars(MAX_BODY_LENGTH)} Zeichen`;
+    });
+    const actions = el('div', 'omoc-body-actions');
+    const save = el('button', `omoc-btn${saving ? ' is-busy' : ''}`, 'Prompt speichern') as HTMLButtonElement;
+    save.type = 'button';
+    save.disabled = saving;
+    const discard = el('button', 'omoc-btn-ghost', 'Verwerfen') as HTMLButtonElement;
+    discard.type = 'button';
+    discard.disabled = saving;
+    const count = el('span', 'omoc-charcount', `${fmtChars(textarea.value.length)} / ${fmtChars(MAX_BODY_LENGTH)} Zeichen`);
+    save.addEventListener('click', () => void saveAgentBody(agentId, textarea.value));
+    discard.addEventListener('click', () => {
+      const restored = bodyCache.get(agentId) ?? '';
+      bodyDraft.delete(agentId);
+      textarea.value = restored;
+      count.textContent = `${fmtChars(restored.length)} / ${fmtChars(MAX_BODY_LENGTH)} Zeichen`;
+    });
+    actions.append(save, discard, count);
+    editor.append(textarea, actions);
+    details.append(editor);
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        bodyOpen.add(agentId);
+        if (!bodyCache.has(agentId)) void fetchAgentBody(agentId);
+      } else {
+        bodyOpen.delete(agentId);
+        bodyDraft.delete(agentId);
+      }
+    });
+    body.append(details);
   }
-  body.append(rows);
+
   card.append(body);
   return card;
 };
 
-/** One card for everything the chains don't claim: orphan agents and unmatched drift. */
-const buildUnmatchedCard = (
-  orphans: { agent: AgentRow; drift?: Drift }[],
-  unmatched: Drift[],
-): HTMLElement | null => {
-  if (orphans.length === 0 && unmatched.length === 0) return null;
-  const card = el('div', 'omoc-card');
-  const head = el('div', 'omoc-card-head');
-  head.append(el('span', 'omoc-persona', 'Nicht zugeordnet'));
-  const badges = el('div', 'omoc-card-badges');
-  if (orphans.length > 0) badges.append(badge('info', `${orphans.length} verwaist`));
-  if (unmatched.length > 0) badges.append(badge('warning', `${unmatched.length} Drift`));
-  head.append(badges);
-  card.append(head);
-
-  const body = el('div', 'omoc-card-body');
-  const rows = el('div', 'omoc-rows');
-  for (const orphan of orphans) {
-    const row = el('div', 'omoc-row');
-    const name = el('span', 'omoc-agent');
-    name.append(document.createTextNode(orphan.agent.id));
-    if (orphan.agent.file) name.append(el('span', 'omoc-agent-file', orphan.agent.file));
-    row.append(name);
-    const model = el('span', 'omoc-model', orphan.agent.model ? shortModel(orphan.agent.model) : 'kein Modell gesetzt');
-    if (orphan.agent.model) model.title = orphan.agent.model;
-    row.append(model);
-    row.append(badge('info', 'Verwaist', orphan.drift?.detail ?? 'Gehört zu keiner Kette.'));
-    rows.append(row);
-    const detail = orphan.drift?.detail;
-    if (detail) rows.append(el('div', 'omoc-row-detail', detail));
-  }
-  for (const entry of unmatched) {
-    const row = el('div', 'omoc-row');
-    row.append(el('span', 'omoc-agent', entry.agentId));
-    row.append(badge(entry.kind === 'missing-agent' ? 'error' : 'warning', DRIFT_LABEL[entry.kind] ?? entry.kind, entry.detail ?? ''));
-    rows.append(row);
-    if (entry.detail) {
-      const tone = entry.kind === 'missing-agent' ? 'is-missing' : 'is-drift';
-      rows.append(el('div', `omoc-row-detail ${tone}`, entry.detail));
-    }
-  }
-  body.append(rows);
-  card.append(body);
-  return card;
-};
-
-const buildChainsTab = (state: ServiceState): HTMLElement => {
+const buildAgentsTab = (state: ServiceState): HTMLElement => {
   const wrap = el('div', 'omoc-tabpane');
 
   const toolbar = el('div', 'omoc-toolbar');
-  const button = el('button', `omoc-btn${regenerating ? ' is-busy' : ''}`, 'Agents neu generieren');
+  const button = el('button', `omoc-btn${regenerating ? ' is-busy' : ''}`, 'Fehlende Agents erzeugen');
   button.type = 'button';
   button.disabled = regenerating || !projectDir.trim();
   button.addEventListener('click', () => {
     void runRegenerate();
   });
   toolbar.append(button);
+  const updateButton = el('button', `omoc-btn-ghost${packBusy === 'update' ? ' is-busy' : ''}`, 'Agents aktualisieren') as HTMLButtonElement;
+  updateButton.type = 'button';
+  updateButton.disabled = packBusy !== null || regenerating || !projectDir.trim();
+  updateButton.title = 'Agent-Doctrine auffrischen (Pack aktualisieren): Modelle und <!-- custom:begin -->-Blöcke bleiben erhalten.';
+  updateButton.addEventListener('click', () => {
+    void runPackUpdate();
+  });
+  toolbar.append(updateButton);
   const refresh = el('button', 'omoc-btn-ghost', 'Zustand neu laden');
   refresh.type = 'button';
   refresh.disabled = regenerating;
@@ -944,57 +1297,64 @@ const buildChainsTab = (state: ServiceState): HTMLElement => {
     void loadState();
   });
   toolbar.append(refresh);
-  toolbar.append(el('span', 'omoc-hint', `${state.agents.length} Agenten · ${state.drift.length} Drift`));
+  const missingCount = state.reference.filter((entry) => entry.kind === 'missing-agent').length;
+  toolbar.append(el('span', 'omoc-hint', `${state.agents.length} Agenten · ${missingCount} fehlen`));
   wrap.append(toolbar);
+  wrap.append(el('div', 'omoc-hint', 'Existierende Agentendateien werden nie verändert — es werden nur fehlende Dateien neu angelegt. „Agents aktualisieren“ frischt die Doctrine-Inhalte auf und behält Modell und <!-- custom:begin -->-Blöcke.'));
 
-  if (!state.packInstalled) {
+  // Partial install: pack.json exists but chains.json is missing/unreadable.
+  // The fully-missing case is covered by the header-level pack banner.
+  if (!state.packInstalled && state.installedPackVersion) {
     const notice = el('div', 'omoc-banner is-warning');
     notice.setAttribute('role', 'status');
     notice.append(el('span', 'omoc-glyph', '!'));
     const body = el('div', 'omoc-banner-body');
-    body.append(el('div', 'omoc-banner-title', 'Pack nicht installiert'));
-    body.append(el('div', 'omoc-banner-text', `In ${state.projectDir || projectDir} wurde kein oh-my-openchamber-Pack gefunden (.opencode/oh-my-openchamber fehlt).`));
+    body.append(el('div', 'omoc-banner-title', 'Pack unvollständig'));
+    body.append(el('div', 'omoc-banner-text', `In ${state.projectDir || projectDir} fehlt oder ist unlesbar: .opencode/oh-my-openchamber/chains.json. „Pack aktivieren“ repariert die Installation.`));
     notice.append(body);
     wrap.append(notice);
   }
 
-  const driftByAgent = new Map<string, Drift[]>();
-  for (const entry of state.drift) {
-    const list = driftByAgent.get(entry.agentId) ?? [];
-    list.push(entry);
-    driftByAgent.set(entry.agentId, list);
-  }
-  const expectedAll = new Set<string>();
-  for (const chain of state.chains) {
-    for (const id of expectedIdsFor(chain)) expectedAll.add(id);
-  }
-  const orphans = state.agents
-    .filter((agent) => !expectedAll.has(agent.id))
-    .map((agent) => ({ agent, drift: (driftByAgent.get(agent.id) ?? []).find((entry) => entry.kind === 'orphan-agent') }));
-  const unmatched = state.drift.filter((entry) => entry.kind !== 'orphan-agent' && !expectedAll.has(entry.agentId));
+  // Card order: derived agents in generator order, then conductor, then custom files.
+  const expected = new Map<string, string>();
+  for (const derived of derivedAgents(state.chains)) expected.set(derived.id, derived.model);
+  const derivedIds = [...expected.keys()];
+  const rest = state.agents.filter((agent) => !expected.has(agent.id));
+  const ordered = [...derivedIds, ...rest.map((agent) => agent.id)];
 
   const cards = el('div', 'omoc-cards');
   cards.style.display = 'flex';
   cards.style.flexDirection = 'column';
   cards.style.gap = '8px';
-  for (const chain of state.chains) {
-    cards.append(buildPersonaCard(chain, state));
-  }
-  const unmatchedCard = buildUnmatchedCard(orphans, unmatched);
-  if (unmatchedCard) cards.append(unmatchedCard);
-  if (state.chains.length === 0) {
+  for (const id of ordered) cards.append(buildAgentCard(id, state, expected));
+  if (state.chains.length === 0 && state.agents.length === 0) {
     const empty = el('div', 'omoc-card');
-    empty.append(el('div', 'omoc-card-body', '') as HTMLElement);
-    empty.lastElementChild?.append(el('span', 'omoc-hint', 'Keine Personas in chains.json gefunden.'));
+    const emptyBody = el('div', 'omoc-card-body');
+    emptyBody.append(el('span', 'omoc-hint', 'Keine Personas in chains.json gefunden.'));
+    empty.append(emptyBody);
     cards.append(empty);
   }
   wrap.append(cards);
 
-  if (state.chainsDoc?.trim()) {
+  // chains.json is documentation now — collapsed reference at the bottom.
+  if (state.chains.length > 0) {
     const details = el('details', 'omoc-details');
-    details.append(el('summary', '', 'chains.json – Hinweis des Packs'));
-    const doc = el('pre', 'omoc-doc omoc-code', state.chainsDoc);
-    details.append(doc);
+    details.append(el('summary', '', 'chains.json – Referenz (nur Dokumentation)'));
+    const ref = el('div', 'omoc-doc');
+    ref.style.display = 'flex';
+    ref.style.flexDirection = 'column';
+    ref.style.gap = '8px';
+    for (const chain of state.chains) {
+      const block = el('div', 'omoc-ref-chain');
+      block.append(el('span', 'omoc-ref-persona', chain.persona));
+      for (const group of chainGroupsFor(chain)) block.append(buildRungs(group));
+      ref.append(block);
+    }
+    details.append(ref);
+    if (state.chainsDoc?.trim()) {
+      const doc = el('pre', 'omoc-doc omoc-code', state.chainsDoc);
+      details.append(doc);
+    }
     wrap.append(details);
   }
   return wrap;
@@ -1166,19 +1526,19 @@ const onDirInput = (): void => {
 inputProject.addEventListener('input', onDirInput);
 inputPack.addEventListener('input', onDirInput);
 
-const tabChains = el('button', 'omoc-tab', 'Chains & Agents') as HTMLButtonElement;
-tabChains.type = 'button';
+const tabAgents = el('button', 'omoc-tab', 'Agents & Modelle') as HTMLButtonElement;
+tabAgents.type = 'button';
 const tabReport = el('button', 'omoc-tab', 'Harness-Report') as HTMLButtonElement;
 tabReport.type = 'button';
 
 const paneHost = el('div', 'omoc-pane');
 
-const selectTab = (tab: 'chains' | 'report'): void => {
+const selectTab = (tab: 'agents' | 'report'): void => {
   activeTab = tab;
   paint();
 };
 
-tabChains.addEventListener('click', () => selectTab('chains'));
+tabAgents.addEventListener('click', () => selectTab('agents'));
 tabReport.addEventListener('click', () => selectTab('report'));
 
 const head = el('div', 'omoc-head');
@@ -1194,12 +1554,13 @@ fields.append(fieldProject, fieldPack);
 head.append(fields);
 
 const bannerHost = el('div', 'omoc-bannerhost');
+const packBannerHost = el('div', 'omoc-packbanner');
 const tabs = el('div', 'omoc-tabs');
 tabs.setAttribute('role', 'tablist');
-tabs.append(tabChains, tabReport);
+tabs.append(tabAgents, tabReport);
 
 const panel = el('div', 'omoc');
-panel.append(head, bannerHost, tabs, paneHost);
+panel.append(head, packBannerHost, bannerHost, tabs, paneHost);
 const styleNode = document.createElement('style');
 styleNode.textContent = STYLE;
 document.head.append(styleNode);
@@ -1207,22 +1568,24 @@ root.replaceChildren(panel);
 
 const paint = (): void => {
   bannerHost.replaceChildren(...(banner ? [buildBanner(banner)] : []));
-  tabChains.setAttribute('aria-selected', String(activeTab === 'chains'));
+  const packBanner = appState.kind === 'ready' && activeTab === 'agents' ? buildPackBanner(appState.state) : null;
+  packBannerHost.replaceChildren(...(packBanner ? [packBanner] : []));
+  tabAgents.setAttribute('aria-selected', String(activeTab === 'agents'));
   tabReport.setAttribute('aria-selected', String(activeTab === 'report'));
-  tabChains.classList.toggle('is-active', activeTab === 'chains');
+  tabAgents.classList.toggle('is-active', activeTab === 'agents');
 
-  if (activeTab === 'chains') {
-    tabChains.textContent = 'Chains & Agents';
+  if (activeTab === 'agents') {
+    tabAgents.textContent = 'Agents & Modelle';
     tabReport.textContent = 'Harness-Report';
     if (appState.kind === 'connecting' || appState.kind === 'loading') {
       paneHost.replaceChildren(buildSkeleton('Verbinde mit Dienst …'));
     } else if (appState.kind === 'failed') {
       paneHost.replaceChildren(buildFailedPane(appState.title, appState.detail));
     } else {
-      paneHost.replaceChildren(buildChainsTab(appState.state));
+      paneHost.replaceChildren(buildAgentsTab(appState.state));
     }
   } else {
-    tabChains.textContent = 'Chains & Agents';
+    tabAgents.textContent = 'Agents & Modelle';
     tabReport.textContent = 'Harness-Report';
     paneHost.replaceChildren(buildReportTab());
   }

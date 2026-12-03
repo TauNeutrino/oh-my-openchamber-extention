@@ -1,0 +1,40 @@
+{
+  "_doc": "Single source of models. Personas carry no model ids. A route resolves persona + tier/overlay to a rung; the conductor dispatches with it. Behavior-critical chains stay family-pure; cheap tiers and overlays may mix families. Missing family: nearest available route with a flag in the rationale line.",
+  "conductor": ["opencode-go/glm-5.3#high", "opencode-go/glm-5.3-flash#max"],
+  "personas": {
+    "seeker": {
+      "default": ["opencode-go/glm-5.3-flash#low"],
+      "overlays": {
+        "codebase": ["opencode-go/glm-5.3-flash#low", "opencode-go/deepseek-v4.1-flash#low"],
+        "docs": ["opencode-go/deepseek-v4.1-flash#low", "opencode-go/glm-5.3-flash#low"]
+      }
+    },
+    "worker": {
+      "tiers": {
+        "quick": ["opencode-go/mimo-v2.6-flash", "opencode/hy4-flash-free", "opencode-go/glm-5.3-flash#low"],
+        "low": ["opencode-go/minimax-m3.1-flash#medium", "opencode-go/minimax-m3.1-flash#high"],
+        "high": ["opencode-go/glm-5.3-flash#high", "opencode-go/glm-5.3-flash#max"],
+        "deep": ["opencode-go/glm-5.3#high", "opencode-go/glm-5.3#max"]
+      }
+    },
+    "artist": {
+      "default": ["opencode-go/glm-5.3-flash#high", "opencode-go/glm-5.3-flash#max"]
+    },
+    "writer": {
+      "default": ["opencode-go/glm-5.3#low", "opencode-go/glm-5.3-flash#low"]
+    },
+    "academic": {
+      "default": ["opencode-go/deepseek-v4-pro#max", "opencode-go/glm-5.3#max"]
+    },
+    "architect": {
+      "default": ["opencode-go/glm-5.3#max", "opencode-go/deepseek-v4-pro#max"]
+    },
+    "inspector": {
+      "default": ["opencode-go/glm-5.3#max", "opencode-go/glm-5.3#high"],
+      "overlays": {
+        "plan-review": ["opencode-go/glm-5.3#max", "opencode-go/glm-5.3#high"],
+        "execution-review": ["opencode-go/glm-5.3#max", "opencode-go/glm-5.3#high"]
+      }
+    }
+  }
+}

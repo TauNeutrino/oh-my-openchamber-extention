@@ -1,24 +1,53 @@
 /**
- * omoc-manager local service: serves the pack state (chains ↔ agents with
- * drift), regenerates persona agents by running the pack's own
- * generate-agents.mjs inside the target project, and reads the routing
- * harness report from the pack source directory. Nothing here reads secrets:
- * the host copies only PATH, HOME and locale into this process.
+ * omoc-manager local service.
+ *
+ * Design (v0.2): the agent files in `<project>/.opencode/agents/` are the
+ * canonical, self-managed source of truth — the USER manages agent models and
+ * prompt bodies exclusively through this extension. The pack's
+ * generate-agents.mjs is bootstrap-only (it creates missing files, never
+ * touches existing ones), and chains.json is reference documentation.
+ *
+ * Design (v0.3): the extension is the distribution vehicle for the pack. The
+ * build vendors the pack payload into `service/pack/`; POST /activate installs
+ * it into a project, POST /update-pack refreshes it (doctrine bodies only —
+ * frontmatter, custom blocks and chains.json are preserved). /state reports
+ * bundled vs installed pack version and per-agent staleness.
+ *
+ * Consequently there is no "drift": model differences between an agent file
+ * and chains.json are the user's choice, not an error. /state only reports
+ * info-level `reference` hints (missing expected agents, custom agents) and
+ * per-agent flags. POST /set-agent-model and POST /set-agent-body are the
+ * user's write paths into the agent files.
+ *
+ * Nothing here reads secrets: the host copies only PATH, HOME and locale into
+ * this process.
  */
 
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? '0');
 const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
 if (!PORT) throw new Error('OPENCHAMBER_SERVICE_PORT missing');
 if (!TOKEN) throw new Error('OPENCHAMBER_SERVICE_TOKEN missing');
 
-const VERSION = '0.1.0';
+const VERSION = '0.3.0';
 /** The generator writes agent files and reads persona doctrine; give it room, but not forever. */
 const GENERATE_TIMEOUT_MS = 30_000;
+/** POST bodies carry a whole agent prompt body (up to 100 000 chars); JSON escaping can inflate that. */
+const REQUEST_BODY_LIMIT = 768 * 1024;
+const MAX_BODY_LENGTH = 100_000;
+
+/**
+ * The build vendors the oh-my-openchamber pack here (next to this output file);
+ * /activate and /update-pack copy from it into the target project. Not under
+ * assets/: the panel never needs pack files, and the host only serves a small
+ * MIME allowlist from the package root.
+ */
+const BUNDLED_PACK_DIR = fileURLToPath(new URL('./pack/', import.meta.url));
 
 const STARTED_AT = new Date().toISOString();
 
@@ -33,10 +62,20 @@ type AgentEntry = {
   id: string;
   file: string;
   model: string | null;
+  /** Info-level: the agent's model is documented among the rungs of its chains.json persona. */
+  inReference: boolean;
+  /** Characters of the prompt body (everything after the frontmatter closing `---`). */
+  bodyLength: number;
+  /** Approximation: the agent file was modified after chains.json was installed/updated. */
+  customized: boolean;
+  /** `pack-version:` frontmatter line of the agent file (null when absent). */
+  agentPackVersion: string | null;
+  /** agentPackVersion differs from the bundled pack version (info: refresh via /update-pack). */
+  stale: boolean;
 };
 
-type DriftEntry = {
-  kind: 'model-drift' | 'missing-agent' | 'orphan-agent';
+type ReferenceEntry = {
+  kind: 'missing-agent' | 'custom-agent';
   agentId: string;
   detail: string;
 };
@@ -49,7 +88,13 @@ type StatePayload = {
   chainsDoc: string | null;
   chains: ChainEntry[];
   agents: AgentEntry[];
-  drift: DriftEntry[];
+  reference: ReferenceEntry[];
+  /** Version of the pack vendored into this extension (service/pack/pack.json). */
+  bundledPackVersion: string | null;
+  /** Version of the project's installed pack (.opencode/oh-my-openchamber/pack.json). */
+  installedPackVersion: string | null;
+  /** installedPackVersion is semver-older than bundledPackVersion. */
+  packOutdated: boolean;
 };
 
 class HttpError extends Error {
@@ -90,11 +135,57 @@ const absoluteDir = async (raw: unknown, field: string): Promise<string> => {
   }
 };
 
+/**
+ * A plain filename-safe id: letters/digits first, then word characters, dots
+ * or dashes — no slashes, no `..`, so `<agentId>.md` can never escape the
+ * agents directory.
+ */
+const AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+const agentIdOf = (raw: unknown, field = 'agentId'): string => {
+  if (typeof raw !== 'string' || !AGENT_ID_RE.test(raw) || raw.includes('..')) {
+    throw new HttpError(400, `${field}: must be a plain filename-safe id`);
+  }
+  return raw;
+};
+
+/** Provider/model with optional `#variant`, e.g. `opencode-go/glm-5.3-flash#high`. */
+const MODEL_RE = /^[\w.-]+\/[\w.-]+(#\w+)?$/;
+
+/** Semver-lite: numeric major.minor.patch prefix comparison; unparseable → not older. */
+const semverParts = (value: string): number[] | null => {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(value.trim());
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+};
+
+const isSemverOlder = (candidate: string, reference: string): boolean => {
+  const left = semverParts(candidate);
+  const right = semverParts(reference);
+  if (!left || !right) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (left[i] !== right[i]) return left[i] < right[i];
+  }
+  return false;
+};
+
+/** Reads the vendored pack manifest; null version/ name when the payload is missing. */
+const bundledPack = async (): Promise<{ name: string | null; version: string | null }> => {
+  try {
+    const parsed = JSON.parse(await fsp.readFile(path.join(BUNDLED_PACK_DIR, 'pack.json'), 'utf8')) as Record<string, unknown>;
+    return {
+      name: typeof parsed.name === 'string' ? parsed.name : null,
+      version: typeof parsed.version === 'string' ? parsed.version : null,
+    };
+  } catch {
+    return { name: null, version: null };
+  }
+};
+
 const readBody = (req: http.IncomingMessage): Promise<Record<string, unknown>> => new Promise((resolve, reject) => {
   let body = '';
   req.on('data', (chunk: Buffer) => {
     body += chunk.toString('utf8');
-    if (body.length > 64 * 1024) reject(new HttpError(400, 'body-too-large'));
+    if (body.length > REQUEST_BODY_LIMIT) reject(new HttpError(400, 'body-too-large'));
   });
   req.on('end', () => {
     try {
@@ -129,68 +220,111 @@ const parseChains = (raw: string): { doc: string | null; chains: ChainEntry[] } 
   return { doc: typeof parsed._doc === 'string' ? parsed._doc : null, chains };
 };
 
-/**
- * The agent model sits in the frontmatter between the first two `---` lines;
- * generated files quote the value, hand-written ones may not.
- */
-const parseAgentModel = (markdown: string): string | null => {
-  const lines = markdown.split(/\r?\n/);
-  if (lines[0]?.trim() !== '---') return null;
-  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
-  if (end === -1) return null;
-  for (const line of lines.slice(1, end)) {
-    const match = /^model:\s*(.+)$/.exec(line.trim());
-    if (!match) continue;
-    let value = match[1].trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    }
-    return value || null;
-  }
-  return null;
-};
-
-type ExpectedAgent = { agentId: string; model: string };
+type DerivedAgent = { agentId: string; model: string; persona: string };
 
 /**
  * Same derivation as generate-agents.mjs: tiers beat overlays beat the bare
  * persona, and a persona without any chain produces no agent. The expected
  * model is the first rung of the resolved chain (variant chain if present,
- * else the persona default).
+ * else the persona default) — used only for the "not generated yet" hint and
+ * the reference badge, never as an error.
  */
-const deriveExpectedAgents = (chains: ChainEntry[]): ExpectedAgent[] => {
-  const expected: ExpectedAgent[] = [];
+const deriveExpectedAgents = (chains: ChainEntry[]): DerivedAgent[] => {
+  const expected: DerivedAgent[] = [];
   for (const chain of chains) {
     if (chain.tiers) {
       for (const [variant, rungs] of Object.entries(chain.tiers)) {
-        if (isRungArray(rungs)) expected.push({ agentId: `${chain.persona}-${variant}`, model: rungs[0] });
+        if (isRungArray(rungs)) expected.push({ agentId: `${chain.persona}-${variant}`, model: rungs[0], persona: chain.persona });
       }
     } else if (chain.overlays) {
       for (const [variant, rungs] of Object.entries(chain.overlays)) {
-        if (isRungArray(rungs)) expected.push({ agentId: `${chain.persona}-${variant}`, model: rungs[0] });
+        if (isRungArray(rungs)) expected.push({ agentId: `${chain.persona}-${variant}`, model: rungs[0], persona: chain.persona });
       }
     } else if (chain.default) {
-      expected.push({ agentId: chain.persona, model: chain.default[0] });
+      expected.push({ agentId: chain.persona, model: chain.default[0], persona: chain.persona });
     }
   }
   return expected;
 };
 
-const buildState = async (projectDir: string): Promise<StatePayload> => {
-  const packDir = path.join(projectDir, '.opencode', 'oh-my-openchamber');
-  const agentsDir = path.join(projectDir, '.opencode', 'agents');
-  const generator = path.join(packDir, 'generate-agents.mjs');
-  const payload: StatePayload = {
-    ok: true,
-    projectDir,
-    packInstalled: false,
-    generator,
-    chainsDoc: null,
-    chains: [],
-    agents: [],
-    drift: [],
-  };
+/**
+ * For every derivable agent: the union of all rungs of its chains.json persona
+ * (default + tiers + overlays). `inReference` is true when the agent file's
+ * current model appears in that set — the user may freely pick any documented
+ * rung; models outside chains.json are allowed but flagged info-level.
+ */
+const buildReferenceIndex = (chains: ChainEntry[], expected: DerivedAgent[]): Map<string, Set<string>> => {
+  const rungsByPersona = new Map<string, Set<string>>();
+  for (const chain of chains) {
+    const set = new Set<string>();
+    for (const rung of chain.default ?? []) set.add(rung);
+    for (const rungs of Object.values(chain.tiers ?? {})) for (const rung of rungs ?? []) set.add(rung);
+    for (const rungs of Object.values(chain.overlays ?? {})) for (const rung of rungs ?? []) set.add(rung);
+    rungsByPersona.set(chain.persona, set);
+  }
+  const index = new Map<string, Set<string>>();
+  for (const agent of expected) {
+    const rungs = rungsByPersona.get(agent.persona);
+    if (rungs) index.set(agent.agentId, rungs);
+  }
+  return index;
+};
 
+/** Reads the `pack-version:` value from the frontmatter (null when absent). */
+const parseAgentPackVersion = (parts: AgentFileParts): string | null => {
+  for (const line of parts.head.slice(1)) {
+    const match = /^pack-version:\s*(.+)$/.exec(line.trim());
+    if (match) return match[1].trim() || null;
+  }
+  return null;
+};
+
+type AgentFileParts = { head: string[]; modelIndex: number; body: string };
+/**
+ * Splits an agent file into frontmatter head lines and the prompt body while
+ * preserving every original byte: lines keep their `\r` when the file uses
+ * CRLF. `modelIndex` is the index of the `model:` line inside the frontmatter
+ * (or -1). Files without a frontmatter split to `null`.
+ */
+const splitAgentFile = (markdown: string): AgentFileParts | null => {
+  const lines = markdown.split('\n');
+  if (lines[0]?.trim() !== '---') return null;
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end === -1) return null;
+  let modelIndex = -1;
+  for (let i = 1; i < end; i += 1) {
+    if (/^model:\s*(.+)$/.test(lines[i].trim())) {
+      modelIndex = i;
+      break;
+    }
+  }
+  return { head: lines.slice(0, end + 1), modelIndex, body: lines.slice(end + 1).join('\n') };
+};
+
+/** Reads the `model:` value from the frontmatter; generated files quote it, hand-written ones may not. */
+const parseAgentModel = (markdown: string): string | null => {
+  const parts = splitAgentFile(markdown);
+  if (!parts || parts.modelIndex === -1) return null;
+  const match = /^model:\s*(.+)$/.exec(parts.head[parts.modelIndex].trim());
+  if (!match) return null;
+  let value = match[1].trim();
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1);
+  }
+  return value || null;
+};
+
+type PackContext = {
+  chains: ChainEntry[];
+  chainsDoc: string | null;
+  chainsMtimeMs: number;
+  expected: Map<string, DerivedAgent>;
+  referenceIndex: Map<string, Set<string>>;
+};
+
+/** Loads chains.json + derived reference data; null when the pack is not installed. */
+const loadPackContext = async (projectDir: string): Promise<PackContext | null> => {
+  const packDir = path.join(projectDir, '.opencode', 'oh-my-openchamber');
   let chains: ChainEntry[];
   let chainsDoc: string | null;
   try {
@@ -198,59 +332,171 @@ const buildState = async (projectDir: string): Promise<StatePayload> => {
     chains = parsed.chains;
     chainsDoc = parsed.doc;
   } catch {
-    return payload; // missing or invalid chains.json → pack not installed
+    return null; // missing or invalid chains.json → pack not installed
   }
-  payload.packInstalled = true;
-  payload.chains = chains;
-  payload.chainsDoc = chainsDoc;
+  let chainsMtimeMs = 0;
+  try {
+    chainsMtimeMs = (await fsp.stat(path.join(packDir, 'chains.json'))).mtimeMs;
+  } catch {
+    // No mtime → the customized approximation reports false.
+  }
+  const expectedList = deriveExpectedAgents(chains);
+  return {
+    chains,
+    chainsDoc,
+    chainsMtimeMs,
+    expected: new Map(expectedList.map((entry) => [entry.agentId, entry])),
+    referenceIndex: buildReferenceIndex(chains, expectedList),
+  };
+};
 
+const agentFileFor = (projectDir: string, agentId: string): string =>
+  path.join(projectDir, '.opencode', 'agents', `${agentId}.md`);
+
+const buildAgentEntry = async (projectDir: string, agentId: string, ctx: PackContext, bundledVersion: string | null): Promise<AgentEntry> => {
+  const file = `${agentId}.md`;
+  const entry: AgentEntry = {
+    id: agentId,
+    file,
+    model: null,
+    inReference: false,
+    bodyLength: 0,
+    customized: false,
+    agentPackVersion: null,
+    stale: false,
+  };
+  let markdown: string | null = null;
+  let mtimeMs = 0;
+  try {
+    const stat = await fsp.stat(agentFileFor(projectDir, agentId));
+    mtimeMs = stat.mtimeMs;
+    markdown = await fsp.readFile(agentFileFor(projectDir, agentId), 'utf8');
+  } catch {
+    return entry; // unreadable/missing file: neutral entry, surfaced as reference info elsewhere
+  }
+  const parts = splitAgentFile(markdown);
+  entry.model = parts ? parseAgentModel(markdown) : null;
+  if (parts) {
+    entry.bodyLength = parts.body.replace(/^\n/, '').length;
+    entry.agentPackVersion = parseAgentPackVersion(parts);
+  }
+  entry.customized = mtimeMs > ctx.chainsMtimeMs;
+  const rungs = ctx.referenceIndex.get(agentId);
+  entry.inReference = rungs !== undefined && entry.model !== null && rungs.has(entry.model);
+  entry.stale = bundledVersion !== null && entry.agentPackVersion !== null && entry.agentPackVersion !== bundledVersion;
+  return entry;
+};
+
+/** Project's pack manifest version; independent of chains.json validity. */
+const installedPackVersionOf = async (projectDir: string): Promise<string | null> => {
+  try {
+    const parsed = JSON.parse(await fsp.readFile(path.join(projectDir, '.opencode', 'oh-my-openchamber', 'pack.json'), 'utf8')) as Record<string, unknown>;
+    return typeof parsed.version === 'string' ? parsed.version : null;
+  } catch {
+    return null;
+  }
+};
+
+const buildState = async (projectDir: string): Promise<StatePayload> => {
+  const bundled = await bundledPack();
+  const installedPackVersion = await installedPackVersionOf(projectDir);
+  const ctx = await loadPackContext(projectDir);
+  const payload: StatePayload = {
+    ok: true,
+    projectDir,
+    packInstalled: false,
+    generator: path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs'),
+    chainsDoc: null,
+    chains: [],
+    agents: [],
+    reference: [],
+    bundledPackVersion: bundled.version,
+    installedPackVersion,
+    packOutdated: installedPackVersion !== null
+      && bundled.version !== null
+      && isSemverOlder(installedPackVersion, bundled.version),
+  };
+  if (!ctx) return payload;
+  payload.packInstalled = true;
+  payload.chains = ctx.chains;
+  payload.chainsDoc = ctx.chainsDoc;
+
+  const agentsDir = path.join(projectDir, '.opencode', 'agents');
   let files: string[] = [];
   try {
     files = (await fsp.readdir(agentsDir)).filter((name) => name.endsWith('.md')).sort();
   } catch {
-    // No agents directory yet: every expected agent is simply missing.
+    // No agents directory yet: every expected agent is simply "not generated yet".
   }
-  const models = new Map<string, string | null>();
+
   const agents: AgentEntry[] = [];
   for (const file of files) {
-    let model: string | null = null;
-    try {
-      model = parseAgentModel(await fsp.readFile(path.join(agentsDir, file), 'utf8'));
-    } catch {
-      // Unreadable agent file counts as "no model" rather than failing /state.
-    }
     const id = file.slice(0, -3);
-    models.set(id, model);
-    agents.push({ id, file, model });
+    agents.push(await buildAgentEntry(projectDir, id, ctx, bundled.version));
   }
   payload.agents = agents;
 
-  const expected = deriveExpectedAgents(chains);
-  const expectedIds = new Set(expected.map((entry) => entry.agentId));
-  const drift: DriftEntry[] = [];
-  for (const { agentId, model } of expected) {
-    const actual = models.get(agentId);
-    if (actual === undefined) {
-      drift.push({ kind: 'missing-agent', agentId, detail: 'expected agent file not found' });
-    } else if (actual !== model) {
-      drift.push({ kind: 'model-drift', agentId, detail: `agent model '${actual ?? '—'}' ≠ first chain rung '${model}'` });
+  // chains.json is documentation, not a constraint — only info-level hints here.
+  const reference: ReferenceEntry[] = [];
+  const presentIds = new Set(agents.map((agent) => agent.id));
+  for (const agentId of ctx.expected.keys()) {
+    if (!presentIds.has(agentId)) {
+      reference.push({ kind: 'missing-agent', agentId, detail: 'erwarteter Persona-Agent noch nicht erzeugt' });
     }
   }
   for (const agent of agents) {
-    if (agent.id === 'conductor') continue; // conductor is host-managed, never an orphan
-    if (!expectedIds.has(agent.id)) {
-      drift.push({ kind: 'orphan-agent', agentId: agent.id, detail: 'agent file is neither conductor.md nor an expected persona agent' });
+    if (agent.id === 'conductor') continue; // host-managed, never reported as custom
+    if (!ctx.expected.has(agent.id)) {
+      reference.push({ kind: 'custom-agent', agentId: agent.id, detail: 'nicht aus chains.json ableitbar (eigener Agent)' });
     }
   }
-  payload.drift = drift;
+  payload.reference = reference;
   return payload;
 };
 
-const runRegenerate = (generator: string, projectDir: string): Promise<{ stdout: string; stderr: string; code: number | null }> =>
+/**
+ * Rewrites ONLY the model value inside the frontmatter, byte-preserving
+ * everything else (indentation, quoting of neighbours, CRLF, body). The new
+ * value is written quoted, like the generator does. When the frontmatter has
+ * no `model:` line, one is inserted right after the opening `---`; a file
+ * without frontmatter is rejected.
+ */
+const applyAgentModel = (markdown: string, model: string): string => {
+  const lines = markdown.split('\n');
+  if (lines[0]?.trim() !== '---') throw new HttpError(400, 'agent file has no frontmatter');
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end === -1) throw new HttpError(400, 'agent file frontmatter is not closed');
+  const eol = lines[0].endsWith('\r') ? '\r\n' : '\n';
+  for (let i = 1; i < end; i += 1) {
+    const match = /^(\s*)model:/.exec(lines[i]);
+    if (!match) continue;
+    lines[i] = `${match[1]}model: "${model}"${lines[i].endsWith('\r') ? '\r' : ''}`;
+    return lines.join('\n');
+  }
+  lines.splice(1, 0, `model: "${model}"`);
+  return lines.join('\n');
+};
+
+/**
+ * Replaces everything after the frontmatter closing `---` with the given body
+ * (leading newlines trimmed, trailing newline ensured). The frontmatter —
+ * description/mode/model/permissions — is NOT editable through this path.
+ */
+const applyAgentBody = (markdown: string, body: string): string => {
+  const lines = markdown.split('\n');
+  if (lines[0]?.trim() !== '---') throw new HttpError(400, 'agent file has no frontmatter');
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end === -1) throw new HttpError(400, 'agent file frontmatter is not closed');
+  const head = lines.slice(0, end + 1).join('\n');
+  const clean = body.replace(/^\n/, '');
+  return `${head}\n${clean}${clean.endsWith('\n') ? '' : '\n'}`;
+};
+
+const runGenerator = (generator: string, projectDir: string, refresh = false): Promise<{ stdout: string; stderr: string; code: number | null }> =>
   new Promise((resolve) => {
     execFile(
       process.execPath,
-      [generator, projectDir],
+      refresh ? [generator, projectDir, '--refresh'] : [generator, projectDir],
       { timeout: GENERATE_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
       (error, stdout, stderr) => {
         const code = (error as (NodeJS.ErrnoException & { code?: number }) & { killed?: boolean })?.code ?? (error ? null : 0);
@@ -258,6 +504,106 @@ const runRegenerate = (generator: string, projectDir: string): Promise<{ stdout:
       },
     );
   });
+
+/**
+ * Copies the bundled pack resources into the project — the shared workhorse of
+ * /activate (install) and /update-pack. chains.json is per-project
+ * configuration and is only ever created when missing, never overwritten;
+ * agent files are never touched here (self-managed, only refreshAgents).
+ */
+const copyPackResources = async (projectDir: string): Promise<string[]> => {
+  const packDir = path.join(projectDir, '.opencode', 'oh-my-openchamber');
+  await fsp.mkdir(packDir, { recursive: true });
+  const steps: string[] = [];
+  for (const dir of ['personas', 'protocols', 'templates']) {
+    await fsp.cp(path.join(BUNDLED_PACK_DIR, dir), path.join(packDir, dir), { recursive: true, force: true });
+    steps.push(`${dir}/ aktualisiert`);
+  }
+  await fsp.cp(
+    path.join(BUNDLED_PACK_DIR, 'skills', 'model-chains'),
+    path.join(projectDir, '.opencode', 'skills', 'model-chains'),
+    { recursive: true, force: true },
+  );
+  steps.push('skills/model-chains/ aktualisiert');
+  for (const file of ['routes.md', 'generate-agents.mjs', 'pack.json']) {
+    await fsp.copyFile(path.join(BUNDLED_PACK_DIR, file), path.join(packDir, file));
+    steps.push(`${file} aktualisiert`);
+  }
+  const chainsTarget = path.join(packDir, 'chains.json');
+  try {
+    await fsp.access(chainsTarget);
+    steps.push('chains.json beibehalten (Projekt-Konfiguration)');
+  } catch {
+    await fsp.copyFile(path.join(BUNDLED_PACK_DIR, 'chains.json'), chainsTarget);
+    steps.push('chains.json neu erstellt');
+  }
+  return steps;
+};
+
+/**
+ * First-install conductor.md (mirrors the pack's install.mjs): copy only when
+ * missing, add the pack-version line, pin the model to the project's fresh
+ * chains.json top-level `conductor` rung.
+ */
+const installConductor = async (projectDir: string, packVersion: string | null): Promise<string[]> => {
+  const agentsDir = path.join(projectDir, '.opencode', 'agents');
+  const dst = path.join(agentsDir, 'conductor.md');
+  try {
+    await fsp.access(dst);
+    return ['conductor.md beibehalten (selbst verwaltet)'];
+  } catch {
+    // create below
+  }
+  await fsp.mkdir(agentsDir, { recursive: true });
+  let md = await fsp.readFile(path.join(BUNDLED_PACK_DIR, 'conductor.md'), 'utf8');
+  if (packVersion) md = md.replace(/^---\n/, `---\npack-version: ${packVersion}\n`);
+  let pinned: string | null = null;
+  try {
+    const chains = JSON.parse(await fsp.readFile(path.join(projectDir, '.opencode', 'oh-my-openchamber', 'chains.json'), 'utf8')) as Record<string, unknown>;
+    const rung = Array.isArray(chains.conductor) ? chains.conductor[0] : null;
+    if (typeof rung === 'string' && MODEL_RE.test(rung)) pinned = rung;
+  } catch {
+    // chains.json missing/unparsable in a partially installed project: leave unpinned
+  }
+  if (pinned) {
+    const headEnd = md.indexOf('\n---', 4);
+    const head = md.slice(0, headEnd < 0 ? undefined : headEnd);
+    if (/^model:\s*\S/m.test(head)) md = md.replace(/^model:\s*\S.*$/m, `model: ${pinned}`);
+    else md = md.replace(/^---\n/, `---\nmodel: ${pinned}\n`);
+  }
+  await fsp.writeFile(dst, md, 'utf8');
+  return [pinned ? `conductor.md erstellt (Modell gepinnt: ${pinned})` : 'conductor.md erstellt (keine Rung — Modell offen)'];
+};
+
+/**
+ * Update-merge for an existing conductor.md: the project frontmatter is kept
+ * (only the pack-version line is added/updated), everything after the
+ * frontmatter close is replaced with the bundled conductor body. Files without
+ * frontmatter are skipped with a warning — never guessed at.
+ */
+const mergeConductor = async (projectDir: string, packVersion: string | null): Promise<string[]> => {
+  const dst = path.join(projectDir, '.opencode', 'agents', 'conductor.md');
+  let markdown: string;
+  try {
+    markdown = await fsp.readFile(dst, 'utf8');
+  } catch {
+    return ['conductor.md nicht vorhanden — übersprungen'];
+  }
+  const lines = markdown.split('\n');
+  if (lines[0]?.trim() !== '---') return ['conductor.md hat kein Frontmatter — übersprungen (nicht überschrieben)'];
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end === -1) return ['conductor.md Frontmatter nicht geschlossen — übersprungen'];
+  const frontmatter = lines.slice(1, end).filter((line) => !/^pack-version:\s*/.test(line.trim()));
+  if (packVersion) frontmatter.push(`pack-version: ${packVersion}`);
+  const bundled = await fsp.readFile(path.join(BUNDLED_PACK_DIR, 'conductor.md'), 'utf8');
+  const bundledParts = splitAgentFile(bundled);
+  const body = (bundledParts ? bundledParts.body.replace(/^\n/, '') : bundled);
+  const next = ['---', ...frontmatter, '---', '', body.endsWith('\n') ? body : `${body}\n`].join('\n');
+  await fsp.writeFile(dst, next, 'utf8');
+  return [packVersion
+    ? `conductor.md aktualisiert (Frontmatter beibehalten, pack-version → ${packVersion})`
+    : 'conductor.md aktualisiert (Frontmatter beibehalten)'];
+};
 
 const handleState = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
   send(res, 200, await buildState(projectDir));
@@ -267,7 +613,7 @@ const handleRegenerate = async (res: http.ServerResponse, projectDir: string): P
   const generator = path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs');
   let output: { stdout: string; stderr: string; code: number | null };
   try {
-    output = await runRegenerate(generator, projectDir);
+    output = await runGenerator(generator, projectDir);
   } catch (error) {
     send(res, 500, {
       ok: false,
@@ -287,6 +633,88 @@ const handleRegenerate = async (res: http.ServerResponse, projectDir: string): P
   send(res, 200, { ...(await buildState(projectDir)), output });
 };
 
+/**
+ * Installs the vendored pack into a project: pack resources (chains.json only
+ * when missing), then the plain generator run (creates missing agent files
+ * only), then first-install conductor.md. Idempotent: a second run changes
+ * nothing that /state reports.
+ */
+const handleActivate = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
+  const bundled = await bundledPack();
+  if (!bundled.version) {
+    throw new HttpError(500, `no bundled pack payload (${BUNDLED_PACK_DIR}pack.json missing)`);
+  }
+  const steps = await copyPackResources(projectDir);
+  const generator = path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs');
+  let generated: { stdout: string; stderr: string; code: number | null };
+  try {
+    generated = await runGenerator(generator, projectDir);
+  } catch (error) {
+    send(res, 500, {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      output: { steps, stdout: '', stderr: '', code: null },
+    });
+    return;
+  }
+  if (generated.code !== 0) {
+    send(res, 500, {
+      ok: false,
+      error: `generate-agents exited with code ${generated.code}`,
+      output: { steps, ...generated },
+    });
+    return;
+  }
+  const conductorSteps = await installConductor(projectDir, bundled.version);
+  send(res, 200, {
+    ...(await buildState(projectDir)),
+    output: { steps: [...steps, ...conductorSteps], ...generated },
+  });
+};
+
+/**
+ * Updates the installed pack: overwrite pack resources (never chains.json,
+ * never agent files), refresh agent doctrine bodies via `generate-agents.mjs
+ * --refresh` (frontmatter + custom blocks preserved), then merge the bundled
+ * conductor body into the project's conductor.md. Explicit user action only.
+ */
+const handleUpdatePack = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
+  const bundled = await bundledPack();
+  if (!bundled.version) {
+    throw new HttpError(500, `no bundled pack payload (${BUNDLED_PACK_DIR}pack.json missing)`);
+  }
+  try {
+    await fsp.access(path.join(projectDir, '.opencode', 'oh-my-openchamber', 'pack.json'));
+  } catch {
+    throw new HttpError(400, 'pack not installed in this project — use POST /activate first');
+  }
+  const steps = await copyPackResources(projectDir);
+  const generator = path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs');
+  let generated: { stdout: string; stderr: string; code: number | null };
+  try {
+    generated = await runGenerator(generator, projectDir, true);
+  } catch (error) {
+    send(res, 500, {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      output: { steps, stdout: '', stderr: '', code: null },
+    });
+    return;
+  }
+  if (generated.code !== 0) {
+    send(res, 500, {
+      ok: false,
+      error: `generate-agents --refresh exited with code ${generated.code}`,
+      output: { steps, ...generated },
+    });
+    return;
+  }
+  const conductorSteps = await mergeConductor(projectDir, bundled.version);
+  send(res, 200, {
+    ...(await buildState(projectDir)),
+    output: { steps: [...steps, ...conductorSteps], ...generated },
+  });
+};
 const handleReport = async (res: http.ServerResponse, packDir: string): Promise<void> => {
   const reportPath = path.join(packDir, 'evals', 'results', 'report.json');
   let raw: string;
@@ -301,6 +729,58 @@ const handleReport = async (res: http.ServerResponse, packDir: string): Promise<
   } catch {
     send(res, 500, { ok: false, error: `report.json is not valid JSON (${reportPath})` });
   }
+};
+
+const handleAgentBody = async (res: http.ServerResponse, projectDir: string, agentId: string): Promise<void> => {
+  const file = agentFileFor(projectDir, agentId);
+  let markdown: string;
+  try {
+    markdown = await fsp.readFile(file, 'utf8');
+  } catch {
+    throw new HttpError(404, `agent file not found (${agentId}.md)`);
+  }
+  const parts = splitAgentFile(markdown);
+  if (!parts) throw new HttpError(400, 'agent file has no frontmatter');
+  const body = parts.body.replace(/^\n/, '');
+  send(res, 200, { ok: true, agentId, body });
+};
+
+const handleSetAgentModel = async (res: http.ServerResponse, projectDir: string, agentId: string, model: unknown): Promise<void> => {
+  if (typeof model !== 'string' || !MODEL_RE.test(model)) {
+    throw new HttpError(400, 'model: must match provider/model with optional #variant (e.g. opencode-go/glm-5.3-flash#high)');
+  }
+  const file = agentFileFor(projectDir, agentId);
+  let markdown: string;
+  try {
+    markdown = await fsp.readFile(file, 'utf8');
+  } catch {
+    throw new HttpError(404, `agent file not found (${agentId}.md)`);
+  }
+  await fsp.writeFile(file, applyAgentModel(markdown, model), 'utf8');
+  const ctx = await loadPackContext(projectDir);
+  if (!ctx) throw new HttpError(500, 'chains.json disappeared while saving');
+  send(res, 200, { ok: true, agent: await buildAgentEntry(projectDir, agentId, ctx, (await bundledPack()).version) });
+};
+
+const handleSetAgentBody = async (res: http.ServerResponse, projectDir: string, agentId: string, body: unknown): Promise<void> => {
+  if (typeof body !== 'string' || body.trim().length === 0) {
+    throw new HttpError(400, 'body: non-empty string required');
+  }
+  if (body.length > MAX_BODY_LENGTH) {
+    throw new HttpError(400, `body: too long (${body.length} > ${MAX_BODY_LENGTH} characters)`);
+  }
+  const file = agentFileFor(projectDir, agentId);
+  let markdown: string;
+  try {
+    markdown = await fsp.readFile(file, 'utf8');
+  } catch {
+    throw new HttpError(404, `agent file not found (${agentId}.md)`);
+  }
+  await fsp.writeFile(file, applyAgentBody(markdown, body), 'utf8');
+  const written = (await fsp.readFile(file, 'utf8')).split('\n');
+  const end = written.findIndex((line, index) => index > 0 && line.trim() === '---');
+  const newBody = end === -1 ? '' : written.slice(end + 1).join('\n').replace(/^\n/, '');
+  send(res, 200, { ok: true, agentId, bodyLength: newBody.length });
 };
 
 const server = http.createServer(async (req, res) => {
@@ -323,9 +803,36 @@ const server = http.createServer(async (req, res) => {
       await handleState(res, await absoluteDir(url.searchParams.get('projectDir'), 'projectDir'));
       return;
     }
+    if (url.pathname === '/agent-body' && req.method === 'GET') {
+      const projectDir = await absoluteDir(url.searchParams.get('projectDir'), 'projectDir');
+      await handleAgentBody(res, projectDir, agentIdOf(url.searchParams.get('agentId')));
+      return;
+    }
     if (url.pathname === '/regenerate' && req.method === 'POST') {
       const body = await readBody(req);
       await handleRegenerate(res, await absoluteDir(body.projectDir, 'projectDir'));
+      return;
+    }
+    if (url.pathname === '/activate' && req.method === 'POST') {
+      const body = await readBody(req);
+      await handleActivate(res, await absoluteDir(body.projectDir, 'projectDir'));
+      return;
+    }
+    if (url.pathname === '/update-pack' && req.method === 'POST') {
+      const body = await readBody(req);
+      await handleUpdatePack(res, await absoluteDir(body.projectDir, 'projectDir'));
+      return;
+    }
+    if (url.pathname === '/set-agent-model' && req.method === 'POST') {
+      const body = await readBody(req);
+      const projectDir = await absoluteDir(body.projectDir, 'projectDir');
+      await handleSetAgentModel(res, projectDir, agentIdOf(body.agentId), body.model);
+      return;
+    }
+    if (url.pathname === '/set-agent-body' && req.method === 'POST') {
+      const body = await readBody(req);
+      const projectDir = await absoluteDir(body.projectDir, 'projectDir');
+      await handleSetAgentBody(res, projectDir, agentIdOf(body.agentId), body.body);
       return;
     }
     if (url.pathname === '/report' && req.method === 'GET') {
