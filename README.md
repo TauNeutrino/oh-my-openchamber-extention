@@ -13,7 +13,11 @@ im jeweiligen Projekt unter `.opencode/`.
 - **Aktualisieren** überschreibt nur Pack-Ressourcen und frischt die
   Agent-Doctrine auf — Modelle, `chains.json` und `<!-- custom:begin -->`-Blöcke
   bleiben erhalten; der Panel zeigt veraltete Agenten („veraltet“) und das
-  Versionsverhältnis (installiert → verfügbar) an.
+  Versionsverhältnis (installiert → verfügbar) an. Beim Build wird das Pack
+  gebündelt (offline-Pfad); zusätzlich prüft das Panel das neueste GitHub-Release
+  von **TauNeutrino/oh-my-openchamber** (5-Min-Cache) und bietet
+  „Aus GitHub aktualisieren" — manifest- und sha256-geprüft, erst danach wird
+  etwas angewendet. Ohne Netz läuft alles über die gebündelte Version.
 - `chains.json` ist Referenz-Dokumentation (kein Drift/Fehler).
 - **Releases:** Pack-Releases entstehen in Repo 1 ([oh-my-openchamber](https://github.com/TauNeutrino/oh-my-openchamber), Tag `pack/vX.Y.Z`); die CI dieses Repos bündelt das neueste Release stündlich und taggt `ext/pack-vX.Y.Z`. Neuere Pack-Releases kann die Extension zusätzlich direkt ziehen (Runtime-Pull über `pack-manifest.json`). Details: [AGENTS.md](AGENTS.md) und [docs/RELEASE.md](docs/RELEASE.md).
 - Zusätzlich liest es den Report des Routing-Harness

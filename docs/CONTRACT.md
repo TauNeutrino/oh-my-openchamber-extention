@@ -1,4 +1,4 @@
-# omoc-manager — panel/service contract (v0.3)
+# omoc-manager — panel/service contract (v0.4)
 
 Extension for OpenChamber that manages installed oh-my-openchamber packs.
 
@@ -46,7 +46,7 @@ All JSON. Errors: `{ok: false, error: string}` with status 400 (bad input) /
 ### GET /health
 
 ```json
-{ "ok": true, "startedAt": "iso", "version": "0.3.0" }
+{ "ok": true, "startedAt": "iso", "version": "0.4.0" }
 ```
 
 ### GET /state?projectDir=<absolute>
@@ -74,7 +74,9 @@ All JSON. Errors: `{ok: false, error: string}` with status 400 (bad input) /
   ],
   "bundledPackVersion": "1.1.0",
   "installedPackVersion": "1.0.0",
-  "packOutdated": true
+  "packOutdated": true,
+  "latestRelease": { "tag": "pack/v1.1.0", "version": "1.1.0", "url": "https://github.com/TauNeutrino/oh-my-openchamber/releases/tag/pack/v1.1.0", "checkedAt": "iso" },
+  "releaseNewer": true
 }
 ```
 
@@ -107,6 +109,15 @@ All JSON. Errors: `{ok: false, error: string}` with status 400 (bad input) /
 - `packOutdated` — `installedPackVersion` is semver-older (numeric
   major.minor.patch prefix comparison) than `bundledPackVersion`. Unparseable
   versions never count as outdated.
+- `latestRelease` — newest release of repo 1, fetched from
+  `https://api.github.com/repos/TauNeutrino/oh-my-openchamber/releases/latest`
+  (public API, `Accept: application/vnd.github+json`), parsed from the
+  `pack/vX.Y.Z` tag shape; requires a `pack-manifest.json` asset. Cached at
+  module level for **5 minutes**; network/parse errors yield `null` and never
+  fail /state (offline → `null`, the bundled path keeps working).
+- `releaseNewer` — `installedPackVersion` is semver-older than
+  `latestRelease.version`, regardless of the bundled version (the panel
+  wording distinguishes bundled-vs-release).
 - `reference` replaces the old `drift`. There is no model-drift and no error tone
   anywhere; both entries are informational only:
   - `missing-agent`: a chains-derivable agent with no file on disk ("not generated yet").
@@ -195,11 +206,14 @@ Response: the full `GET /state` shape plus
 500 `{ok: false, error, output}`. Requires the bundled payload
 (`service/pack/pack.json`); otherwise 500.
 
-### POST /update-pack  body { "projectDir": "<absolute>" }
+### POST /update-pack  body { "projectDir": "<absolute>", "source": "bundled" | "release" }
 
 Updates an installed pack. **Explicit user action only** ("Pack aktualisieren" /
-"Agents aktualisieren"). Requires an installed pack (pack.json present,
-else 400 — use /activate).
+"Aus GitHub aktualisieren" / "Agents aktualisieren"). Requires an installed pack
+(pack.json present, else 400 — use /activate). `source` defaults to
+`"bundled"` (existing behavior); `"release"` pulls the newest repo-1 release.
+
+#### source:"bundled" (default, offline-safe)
 
 Update semantics — what is overwritten, what is preserved:
 
@@ -226,6 +240,44 @@ Update semantics — what is overwritten, what is preserved:
 
 Response: the full `GET /state` shape plus
 `output: { steps: string[], stdout, stderr, code }`; generator failure → 500.
+
+#### source:"release" (runtime release-pull, needs GitHub API)
+
+Fetches the newest repo-1 release and applies it after full verification —
+nothing is applied when any check fails:
+
+1. `releases/latest` (5 min cache) → tag `pack/vX.Y.Z` + `pack-manifest.json`
+   asset (`browser_download_url`). Unreachable/unparseable →
+   502 `{ok:false, error}` with a hint that the bundled path is available
+   offline.
+2. Fetch + parse the manifest (`{name, version, files:[{path, sha256}]}`);
+   manifest paths are validated (plain relative paths only — no traversal,
+   no `agents/conductor.md`).
+3. Verify `manifest.version > installedPackVersion` (numeric semver),
+   else 400.
+4. **Stage in memory:** for every manifest file, GET
+   `https://raw.githubusercontent.com/TauNeutrino/oh-my-openchamber/<tag>/<path>`
+   and verify `sha256` (crypto.createHash). Any mismatch/missing file → hard
+   error (502, `sha256 mismatch for N file(s) — update aborted`), nothing applied.
+5. Apply the staged files with the SAME merge rules as the bundled path:
+   pack resources overwritten (`personas/`, `protocols/`, `templates/`,
+   `skills/model-chains/`, `routes.md`, `generate-agents.mjs`, `pack.json`) —
+   never `chains.json` (kept, only created when missing), never agent files.
+   The project's `generate-agents.mjs` is refreshed BEFORE the refresh run so
+   the refreshed generator is used.
+6. Run `generate-agents.mjs <projectDir> --refresh` (frontmatter + custom
+   blocks preserved, pack-version updated to the release version).
+7. conductor.md merge as in the bundled path, but with the release's
+   conductor.md body (from the staged files).
+
+Timeout 30 s per fetch. The release cache is invalidated after a successful
+pull so the next /state re-checks. Response: `GET /state` shape plus
+`output: { steps, source: "release", fetchedFiles, applied: true, stdout, stderr, code }`.
+
+**GitHub-API dependency:** only the release check (`/state.latestRelease`,
+`releaseNewer`) and `source:"release"` need network access; everything else —
+/activate, bundled /update-pack, agent editing, harness report — works fully
+offline from the vendored `service/pack/`.
 
 ### POST /regenerate  body { "projectDir": "<absolute>" }
 
@@ -264,12 +316,17 @@ Both editable as inputs in the panel header; every fetch passes them as query/bo
 
 ## Panel tabs
 
-**Header-level pack banner** (above the tabs, agents tab): pack not installed →
-info banner "Pack nicht installiert" + primary "Pack aktivieren" (busy guard;
-success → switches to the fresh state view). Installed + outdated → warning
-banner "Pack veraltet (installiert X → verfügbar Y)" + primary
-"Pack aktualisieren" + hint that agent files keep model/custom content.
-Current + fresh → subtle "oh-my-openchamber vX ✓" line.
+**Header-level pack banner** (above the tabs, agents tab), in priority order:
+pack not installed → info banner "Pack nicht installiert" + primary
+"Pack aktivieren" (busy guard; success → switches to the fresh state view).
+Newer repo-1 release (`releaseNewer`) → info banner
+"Neues Pack-Release X.Y.Z verfügbar" + primary "Aus GitHub aktualisieren"
+(POST /update-pack source:"release", manifest/sha256-verified) + secondary
+muted action "Alternativ: gebündelt aktualisieren" (offline path).
+Installed + outdated but no newer release (bundled newer than installed, e.g.
+offline sync) → warning banner "Pack veraltet (installiert X → verfügbar Y)"
++ primary "Pack aktualisieren" (bundled) + hint that agent files keep
+model/custom content. Current + fresh → subtle "oh-my-openchamber vX ✓" line.
 
 1. **Agents & Modelle** — one card per agent (derived agents in generator order,
    then conductor, then custom files): agent id + file, badges, the model shown

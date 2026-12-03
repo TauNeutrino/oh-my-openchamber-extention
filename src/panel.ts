@@ -171,6 +171,8 @@ type AgentRow = {
 
 type ReferenceEntry = { kind: 'missing-agent' | 'custom-agent'; agentId: string; detail: string };
 
+type ReleaseInfo = { tag: string; version: string; url: string; checkedAt: string };
+
 type ServiceState = {
   projectDir: string;
   packInstalled: boolean;
@@ -182,6 +184,8 @@ type ServiceState = {
   bundledPackVersion: string | null;
   installedPackVersion: string | null;
   packOutdated: boolean;
+  latestRelease: ReleaseInfo | null;
+  releaseNewer: boolean;
 };
 
 type ReportCase = {
@@ -757,6 +761,14 @@ const stateFromRaw = (raw: Record<string, unknown>): ServiceState => ({
   bundledPackVersion: typeof raw.bundledPackVersion === 'string' && raw.bundledPackVersion ? raw.bundledPackVersion : null,
   installedPackVersion: typeof raw.installedPackVersion === 'string' && raw.installedPackVersion ? raw.installedPackVersion : null,
   packOutdated: raw.packOutdated === true,
+  latestRelease: (() => {
+    if (!raw.latestRelease || typeof raw.latestRelease !== 'object') return null;
+    const release = raw.latestRelease as Record<string, unknown>;
+    return typeof release.tag === 'string' && typeof release.version === 'string'
+      ? { tag: release.tag, version: release.version, url: typeof release.url === 'string' ? release.url : '', checkedAt: '' }
+      : null;
+  })(),
+  releaseNewer: raw.releaseNewer === true,
 });
 
 const readState = async (): Promise<ServiceState> =>
@@ -964,7 +976,7 @@ const runRegenerate = async (): Promise<void> => {
 
 // ------------------------------------------------------------ pack activate/update
 
-let packBusy: 'activate' | 'update' | null = null;
+let packBusy: 'activate' | 'update-release' | 'update-bundled' | null = null;
 
 /** Summarises an activate/update response for the feedback banner. */
 const packOutputDetail = (raw: Record<string, unknown>): string | undefined => {
@@ -996,15 +1008,24 @@ const runPackActivate = async (): Promise<void> => {
   }
 };
 
-const runPackUpdate = async (): Promise<void> => {
+const runPackUpdate = async (source: 'release' | 'bundled'): Promise<void> => {
   if (packBusy) return;
-  packBusy = 'update';
+  packBusy = source === 'release' ? 'update-release' : 'update-bundled';
   paint();
   try {
-    const raw = await serviceRequest('POST', '/update-pack', { body: { projectDir } }) as Record<string, unknown>;
+    const raw = await serviceRequest('POST', '/update-pack', { body: { projectDir, source } }) as Record<string, unknown>;
     appState = { kind: 'ready', state: stateFromRaw(raw) };
     clearEditorCaches();
-    showBanner({ tone: 'success', title: 'Pack aktualisiert', detail: packOutputDetail(raw) }, 10_000);
+    const output = (raw.output ?? {}) as { source?: unknown; fetchedFiles?: unknown };
+    const fromRelease = output.source === 'release';
+    const fetched = typeof output.fetchedFiles === 'number' ? output.fetchedFiles : null;
+    showBanner({
+      tone: 'success',
+      title: fromRelease
+        ? `Release gepullt${fetched !== null ? ` (${fetched} Dateien, sha256-geprüft)` : ''}`
+        : 'Pack aktualisiert (gebündelt)',
+      detail: packOutputDetail(raw),
+    }, 12_000);
     paint();
   } catch (error) {
     showBanner({ tone: 'error', title: 'Aktualisierung fehlgeschlagen', detail: errorDetail(error) });
@@ -1071,6 +1092,29 @@ const buildPackBanner = (state: ServiceState): HTMLElement | null => {
     node.append(body);
     return node;
   }
+  if (state.releaseNewer && state.latestRelease) {
+    const release = state.latestRelease;
+    const node = el('div', 'omoc-banner is-info');
+    node.setAttribute('role', 'status');
+    node.append(el('span', 'omoc-glyph', 'i'));
+    const body = el('div', 'omoc-banner-body');
+    body.append(el('div', 'omoc-banner-title', `Neues Pack-Release ${release.version} verfügbar`));
+    body.append(el('div', 'omoc-banner-text',
+      'Vom Pack-Repository (GitHub, manifest- und sha256-geprüft). Agentendateien behalten Modell und <!-- custom:begin -->-Blöcke; chains.json bleibt unangetastet.'));
+    const action = el('button', `omoc-banner-action is-primary${packBusy === 'update-release' ? ' is-busy' : ''}`, 'Aus GitHub aktualisieren');
+    action.type = 'button';
+    action.disabled = packBusy !== null || !projectDir.trim();
+    action.addEventListener('click', () => void runPackUpdate('release'));
+    body.append(action);
+    const fallback = el('button', `omoc-banner-action${packBusy === 'update-bundled' ? ' is-busy' : ''}`, 'Alternativ: gebündelt aktualisieren');
+    fallback.type = 'button';
+    fallback.title = 'Offline-Pfad: die bei Build gebündelte Pack-Version (ohne GitHub-API).';
+    fallback.disabled = packBusy !== null || !projectDir.trim();
+    fallback.addEventListener('click', () => void runPackUpdate('bundled'));
+    body.append(fallback);
+    node.append(body);
+    return node;
+  }
   if (state.packOutdated) {
     const node = el('div', 'omoc-banner is-warning');
     node.setAttribute('role', 'status');
@@ -1080,10 +1124,10 @@ const buildPackBanner = (state: ServiceState): HTMLElement | null => {
       `Pack veraltet (installiert ${state.installedPackVersion} → verfügbar ${bundled ?? '?'})`));
     body.append(el('div', 'omoc-banner-text',
       'Aktualisieren überschreibt Pack-Ressourcen und frischt die Agent-Doctrine auf — Modelle, chains.json und <!-- custom:begin -->-Blöcke bleiben erhalten.'));
-    const action = el('button', `omoc-banner-action is-primary${packBusy === 'update' ? ' is-busy' : ''}`, 'Pack aktualisieren');
+    const action = el('button', `omoc-banner-action is-primary${packBusy === 'update-bundled' ? ' is-busy' : ''}`, 'Pack aktualisieren');
     action.type = 'button';
     action.disabled = packBusy !== null || !projectDir.trim();
-    action.addEventListener('click', () => void runPackUpdate());
+    action.addEventListener('click', () => void runPackUpdate('bundled'));
     body.append(action);
     node.append(body);
     return node;
@@ -1282,12 +1326,12 @@ const buildAgentsTab = (state: ServiceState): HTMLElement => {
     void runRegenerate();
   });
   toolbar.append(button);
-  const updateButton = el('button', `omoc-btn-ghost${packBusy === 'update' ? ' is-busy' : ''}`, 'Agents aktualisieren') as HTMLButtonElement;
+  const updateButton = el('button', `omoc-btn-ghost${packBusy === 'update-bundled' ? ' is-busy' : ''}`, 'Agents aktualisieren') as HTMLButtonElement;
   updateButton.type = 'button';
   updateButton.disabled = packBusy !== null || regenerating || !projectDir.trim();
-  updateButton.title = 'Agent-Doctrine auffrischen (Pack aktualisieren): Modelle und <!-- custom:begin -->-Blöcke bleiben erhalten.';
+  updateButton.title = 'Agent-Doctrine auffrischen (Pack aktualisieren, gebündelt): Modelle und <!-- custom:begin -->-Blöcke bleiben erhalten.';
   updateButton.addEventListener('click', () => {
-    void runPackUpdate();
+    void runPackUpdate('bundled');
   });
   toolbar.append(updateButton);
   const refresh = el('button', 'omoc-btn-ghost', 'Zustand neu laden');

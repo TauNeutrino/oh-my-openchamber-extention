@@ -24,6 +24,7 @@
  */
 
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
@@ -34,7 +35,7 @@ const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
 if (!PORT) throw new Error('OPENCHAMBER_SERVICE_PORT missing');
 if (!TOKEN) throw new Error('OPENCHAMBER_SERVICE_TOKEN missing');
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 /** The generator writes agent files and reads persona doctrine; give it room, but not forever. */
 const GENERATE_TIMEOUT_MS = 30_000;
 /** POST bodies carry a whole agent prompt body (up to 100 000 chars); JSON escaping can inflate that. */
@@ -48,6 +49,63 @@ const MAX_BODY_LENGTH = 100_000;
  * MIME allowlist from the package root.
  */
 const BUNDLED_PACK_DIR = fileURLToPath(new URL('./pack/', import.meta.url));
+
+/**
+ * Runtime release-pull: repo 1 cuts pack releases (tag `pack/vX.Y.Z`, GitHub
+ * release with the `pack-manifest.json` asset). The bundled copy is the
+ * offline fallback; a NEWER release can be pulled live. Public API only —
+ * no credentials. api.github.com unreachable → release features degrade to
+ * null/false, /state and the bundled path keep working.
+ */
+const RELEASE_REPO = 'TauNeutrino/oh-my-openchamber';
+const RELEASE_API_URL = `https://api.github.com/repos/${RELEASE_REPO}/releases/latest`;
+const RELEASE_RAW_BASE = `https://raw.githubusercontent.com/${RELEASE_REPO}/`;
+const RELEASE_CACHE_MS = 5 * 60_000;
+const RELEASE_FETCH_TIMEOUT_MS = 30_000;
+
+type ReleaseInfo = {
+  tag: string;
+  version: string;
+  url: string;
+  checkedAt: string;
+};
+
+/** Module-level cache (5 min); holds the manifest asset URL privately. */
+let releaseCache: { at: number; info: ReleaseInfo | null; manifestAssetUrl: string | null } | null = null;
+
+const fetchLatestRelease = async (): Promise<{ info: ReleaseInfo | null; manifestAssetUrl: string | null }> => {
+  if (releaseCache && Date.now() - releaseCache.at < RELEASE_CACHE_MS) {
+    return { info: releaseCache.info, manifestAssetUrl: releaseCache.manifestAssetUrl };
+  }
+  releaseCache = { at: Date.now(), info: null, manifestAssetUrl: null };
+  try {
+    const response = await fetch(RELEASE_API_URL, {
+      headers: { Accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(RELEASE_FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) return { info: null, manifestAssetUrl: null };
+    const payload = JSON.parse(await response.text()) as Record<string, unknown>;
+    const tag = typeof payload.tag_name === 'string' ? payload.tag_name : null;
+    const versionMatch = tag ? /^pack\/v(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)$/.exec(tag) : null;
+    const assets = Array.isArray(payload.assets) ? payload.assets : [];
+    const manifestAsset = assets.find((asset): asset is Record<string, unknown> =>
+      !!asset && typeof asset === 'object' && (asset as Record<string, unknown>).name === 'pack-manifest.json');
+    const assetUrl = manifestAsset && typeof manifestAsset.browser_download_url === 'string'
+      ? manifestAsset.browser_download_url
+      : null;
+    if (!tag || !versionMatch || !assetUrl) return { info: null, manifestAssetUrl: null };
+    const info: ReleaseInfo = {
+      tag,
+      version: versionMatch[1],
+      url: typeof payload.html_url === 'string' ? payload.html_url : assetUrl,
+      checkedAt: new Date().toISOString(),
+    };
+    releaseCache = { at: Date.now(), info, manifestAssetUrl: assetUrl };
+    return { info, manifestAssetUrl: assetUrl };
+  } catch {
+    return { info: null, manifestAssetUrl: null };
+  }
+};
 
 const STARTED_AT = new Date().toISOString();
 
@@ -95,6 +153,10 @@ type StatePayload = {
   installedPackVersion: string | null;
   /** installedPackVersion is semver-older than bundledPackVersion. */
   packOutdated: boolean;
+  /** Newest repo-1 release (5 min cache); null when unreachable/unparseable. */
+  latestRelease: ReleaseInfo | null;
+  /** installedPackVersion is semver-older than latestRelease.version. */
+  releaseNewer: boolean;
 };
 
 class HttpError extends Error {
@@ -400,6 +462,7 @@ const installedPackVersionOf = async (projectDir: string): Promise<string | null
 const buildState = async (projectDir: string): Promise<StatePayload> => {
   const bundled = await bundledPack();
   const installedPackVersion = await installedPackVersionOf(projectDir);
+  const { info: latestRelease } = await fetchLatestRelease();
   const ctx = await loadPackContext(projectDir);
   const payload: StatePayload = {
     ok: true,
@@ -415,6 +478,10 @@ const buildState = async (projectDir: string): Promise<StatePayload> => {
     packOutdated: installedPackVersion !== null
       && bundled.version !== null
       && isSemverOlder(installedPackVersion, bundled.version),
+    latestRelease,
+    releaseNewer: installedPackVersion !== null
+      && latestRelease !== null
+      && isSemverOlder(installedPackVersion, latestRelease.version),
   };
   if (!ctx) return payload;
   payload.packInstalled = true;
@@ -581,7 +648,7 @@ const installConductor = async (projectDir: string, packVersion: string | null):
  * frontmatter close is replaced with the bundled conductor body. Files without
  * frontmatter are skipped with a warning — never guessed at.
  */
-const mergeConductor = async (projectDir: string, packVersion: string | null): Promise<string[]> => {
+const mergeConductor = async (projectDir: string, packVersion: string | null, sourceConductor: string): Promise<string[]> => {
   const dst = path.join(projectDir, '.opencode', 'agents', 'conductor.md');
   let markdown: string;
   try {
@@ -595,15 +662,17 @@ const mergeConductor = async (projectDir: string, packVersion: string | null): P
   if (end === -1) return ['conductor.md Frontmatter nicht geschlossen — übersprungen'];
   const frontmatter = lines.slice(1, end).filter((line) => !/^pack-version:\s*/.test(line.trim()));
   if (packVersion) frontmatter.push(`pack-version: ${packVersion}`);
-  const bundled = await fsp.readFile(path.join(BUNDLED_PACK_DIR, 'conductor.md'), 'utf8');
-  const bundledParts = splitAgentFile(bundled);
-  const body = (bundledParts ? bundledParts.body.replace(/^\n/, '') : bundled);
+  const sourceParts = splitAgentFile(sourceConductor);
+  const body = (sourceParts ? sourceParts.body.replace(/^\n/, '') : sourceConductor);
   const next = ['---', ...frontmatter, '---', '', body.endsWith('\n') ? body : `${body}\n`].join('\n');
   await fsp.writeFile(dst, next, 'utf8');
   return [packVersion
     ? `conductor.md aktualisiert (Frontmatter beibehalten, pack-version → ${packVersion})`
     : 'conductor.md aktualisiert (Frontmatter beibehalten)'];
 };
+
+/** Bundled conductor content for the merge step. */
+const bundledConductor = async (): Promise<string> => fsp.readFile(path.join(BUNDLED_PACK_DIR, 'conductor.md'), 'utf8');
 
 const handleState = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
   send(res, 200, await buildState(projectDir));
@@ -677,8 +746,163 @@ const handleActivate = async (res: http.ServerResponse, projectDir: string): Pro
  * never agent files), refresh agent doctrine bodies via `generate-agents.mjs
  * --refresh` (frontmatter + custom blocks preserved), then merge the bundled
  * conductor body into the project's conductor.md. Explicit user action only.
+ * source:"release" pulls the newest repo-1 release instead of the bundled
+ * payload (manifest-verified fetch; offline-safe bundled path unchanged).
  */
-const handleUpdatePack = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
+type ReleaseManifest = { name: string; version: string; files: { path: string; sha256: string }[] };
+
+/** Manifest asset of the releases/latest payload; parse defects → null. */
+const fetchReleaseManifest = async (assetUrl: string): Promise<ReleaseManifest | null> => {
+  try {
+    const response = await fetch(assetUrl, { signal: AbortSignal.timeout(RELEASE_FETCH_TIMEOUT_MS) });
+    if (!response.ok) return null;
+    const parsed = JSON.parse(await response.text()) as Record<string, unknown>;
+    const name = typeof parsed.name === 'string' ? parsed.name : null;
+    const version = typeof parsed.version === 'string' && /^\d+\.\d+\.\d+/.test(parsed.version) ? parsed.version : null;
+    const files = Array.isArray(parsed.files)
+      ? (parsed.files as unknown[]).filter((entry): entry is { path: string; sha256: string } => {
+          if (!entry || typeof entry !== 'object') return false;
+          const candidate = entry as Record<string, unknown>;
+          if (typeof candidate.path !== 'string' || typeof candidate.sha256 !== 'string') return false;
+          return /^[a-fA-F0-9]{64}$/.test(candidate.sha256) && RELEASE_PATH_RE.test(candidate.path);
+        })
+      : [];
+    if (!name || !version || files.length === 0) return null;
+    return { name, version, files };
+  } catch {
+    return null;
+  }
+};
+
+/** Manifest paths must stay inside the project's .opencode tree — no traversal. */
+const RELEASE_PATH_RE = /^[A-Za-z0-9][\w./-]*$/;
+
+const manifestPathSafe = (rel: string): boolean =>
+  RELEASE_PATH_RE.test(rel) && !rel.includes('..') && !rel.startsWith('/') && rel !== 'agents/conductor.md';
+
+/**
+ * Fetches every manifest file from raw.githubusercontent.com at the release
+ * tag and verifies each sha256 BEFORE anything is applied — everything is
+ * staged in memory; a single mismatch aborts the whole update.
+ */
+const stageReleaseFiles = async (tag: string, files: { path: string; sha256: string }[]): Promise<Map<string, Buffer>> => {
+  const staged = new Map<string, Buffer>();
+  const mismatches: string[] = [];
+  for (const file of files) {
+    if (!manifestPathSafe(file.path)) {
+      mismatches.push(file.path);
+      continue;
+    }
+    const response = await fetch(`${RELEASE_RAW_BASE}${tag}/${file.path}`, {
+      signal: AbortSignal.timeout(RELEASE_FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      throw new HttpError(502, `release fetch failed for ${file.path} (HTTP ${response.status})`);
+    }
+    const content = Buffer.from(await response.arrayBuffer());
+    const actual = crypto.createHash('sha256').update(content).digest('hex');
+    if (actual !== file.sha256.toLowerCase()) {
+      mismatches.push(file.path);
+      continue;
+    }
+    staged.set(file.path, content);
+  }
+  if (mismatches.length > 0) {
+    throw new HttpError(502, `sha256 mismatch for ${mismatches.length} file(s) — update aborted: ${mismatches.slice(0, 5).join(', ')}`);
+  }
+  return staged;
+};
+
+/**
+ * Applies verified release files with the SAME merge rules as the bundled
+ * path: pack resources overwritten, chains.json only when missing, agent
+ * files never (they are refreshed separately via generate-agents.mjs
+ * --refresh, which must already have been written by this step).
+ */
+const applyStagedPack = async (projectDir: string, staged: Map<string, Buffer>): Promise<string[]> => {
+  const packDir = path.join(projectDir, '.opencode', 'oh-my-openchamber');
+  await fsp.mkdir(packDir, { recursive: true });
+  const steps: string[] = [];
+  for (const [rel, content] of staged) {
+    const target = rel.startsWith('skills/')
+      ? path.join(projectDir, '.opencode', rel)
+      : path.join(packDir, rel);
+    if (rel === 'chains.json') {
+      try {
+        await fsp.access(target);
+        steps.push('chains.json beibehalten (Projekt-Konfiguration)');
+        continue;
+      } catch {
+        // create below — first install case
+      }
+    }
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    await fsp.writeFile(target, content);
+    steps.push(`${rel} aktualisiert`);
+  }
+  return steps;
+};
+
+/** release-pull update: manifest-verified fetch of the newest repo-1 release. */
+const handleReleaseUpdatePack = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
+  try {
+    await fsp.access(path.join(projectDir, '.opencode', 'oh-my-openchamber', 'pack.json'));
+  } catch {
+    throw new HttpError(400, 'pack not installed in this project — use POST /activate first');
+  }
+  const installedPackVersion = await installedPackVersionOf(projectDir);
+  const { info: release, manifestAssetUrl } = await fetchLatestRelease();
+  if (!release || !manifestAssetUrl) {
+    throw new HttpError(502, 'release check failed (api.github.com unreachable or no pack-manifest.json asset) — the bundled path is available offline');
+  }
+  const manifest = await fetchReleaseManifest(manifestAssetUrl);
+  if (!manifest) {
+    throw new HttpError(502, 'pack-manifest.json could not be fetched/parsed — the bundled path is available offline');
+  }
+  if (installedPackVersion !== null && !isSemverOlder(installedPackVersion, manifest.version)) {
+    throw new HttpError(400, `release ${manifest.version} is not newer than the installed pack (${installedPackVersion})`);
+  }
+  const staged = await stageReleaseFiles(release.tag, manifest.files);
+  const steps = await applyStagedPack(projectDir, staged);
+  const generator = path.join(projectDir, '.opencode', 'oh-my-openchamber', 'generate-agents.mjs');
+  let generated: { stdout: string; stderr: string; code: number | null };
+  try {
+    generated = await runGenerator(generator, projectDir, true);
+  } catch (error) {
+    send(res, 500, {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      output: { steps, stdout: '', stderr: '', code: null },
+    });
+    return;
+  }
+  if (generated.code !== 0) {
+    send(res, 500, {
+      ok: false,
+      error: `generate-agents --refresh exited with code ${generated.code}`,
+      output: { steps, ...generated },
+    });
+    return;
+  }
+  const conductorSteps = await mergeConductor(projectDir, manifest.version, staged.get('conductor.md')?.toString('utf8') ?? '');
+  releaseCache = null; // force a fresh release check on the next /state
+  send(res, 200, {
+    ...(await buildState(projectDir)),
+    output: {
+      steps: [...steps, ...conductorSteps],
+      source: 'release',
+      fetchedFiles: staged.size,
+      applied: true,
+      ...generated,
+    },
+  });
+};
+
+const handleUpdatePack = async (res: http.ServerResponse, projectDir: string, source: 'bundled' | 'release'): Promise<void> => {
+  if (source === 'release') {
+    await handleReleaseUpdatePack(res, projectDir);
+    return;
+  }
   const bundled = await bundledPack();
   if (!bundled.version) {
     throw new HttpError(500, `no bundled pack payload (${BUNDLED_PACK_DIR}pack.json missing)`);
@@ -709,7 +933,7 @@ const handleUpdatePack = async (res: http.ServerResponse, projectDir: string): P
     });
     return;
   }
-  const conductorSteps = await mergeConductor(projectDir, bundled.version);
+  const conductorSteps = await mergeConductor(projectDir, bundled.version, await bundledConductor());
   send(res, 200, {
     ...(await buildState(projectDir)),
     output: { steps: [...steps, ...conductorSteps], ...generated },
@@ -820,7 +1044,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/update-pack' && req.method === 'POST') {
       const body = await readBody(req);
-      await handleUpdatePack(res, await absoluteDir(body.projectDir, 'projectDir'));
+      await handleUpdatePack(res, await absoluteDir(body.projectDir, 'projectDir'), body.source === 'release' ? 'release' : 'bundled');
       return;
     }
     if (url.pathname === '/set-agent-model' && req.method === 'POST') {
