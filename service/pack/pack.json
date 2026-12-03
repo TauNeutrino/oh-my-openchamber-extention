@@ -1,5 +1,5 @@
 {
   "name": "oh-my-openchamber",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "_doc": "Pack version. The installer copies this file into <project>/.opencode/oh-my-openchamber/pack.json; generated agents and conductor.md carry 'pack-version' frontmatter so the oMoC Pack Manager extension can detect outdated files. Bump on every doctrine/skill change."
 }

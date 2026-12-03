@@ -233,12 +233,35 @@ function extractCustomBlock(body) {
 }
 
 /**
+ * Frontmatter contract for refresh: pack-owned lines (description, mode,
+ * permissions, doctrine-sha256, pack-version) are regenerated on every
+ * refresh; everything else — the model above all (user-curated via the
+ * Pack Manager) and any custom keys — is preserved verbatim. Line-based:
+ * `permissions:` owns its indented block, the rest are single-line keys.
+ */
+function stripPackOwnedFrontmatter(lines) {
+  const out = [];
+  let inPermissions = false;
+  for (const line of lines) {
+    if (inPermissions) {
+      if (/^\s/.test(line) || line.trim() === "") continue;
+      inPermissions = false;
+    }
+    if (/^(pack-version|doctrine-sha256|description|mode):\s*/.test(line)) continue;
+    if (/^permissions:\s*$/.test(line)) { inPermissions = true; continue; }
+    out.push(line);
+  }
+  return out.filter((l) => l.trim() !== "");
+}
+
+/**
  * Refresh persona agent files to the installed pack's current doctrine.
  * Update path for the oMoC Pack Manager extension:
  * - missing agent files are created (same content rules as generateAgents);
- * - existing files keep their ENTIRE frontmatter (model, description, mode,
- *   permissions — user-curated) and any `<!-- custom:begin --> … <!-- custom:end -->`
- *   block in the body, verbatim; only the derived doctrine body is refreshed;
+ * - existing files keep their user-curated frontmatter (model above all) and
+ *   any `<!-- custom:begin --> … <!-- custom:end -->` block in the body,
+ *   verbatim; pack-owned frontmatter (description, mode, permissions,
+ *   doctrine-sha256, pack-version) and the derived doctrine body are refreshed;
  * - the `pack-version:` line in the frontmatter is added or updated.
  * Returns `{ refreshed, customPreserved, created }`.
  */
@@ -280,6 +303,9 @@ export function refreshAgents(projectDir) {
     }
 
     const agentPath = join(agentsDir, `${agentId}.md`);
+    const markdown = readFileSync(join(packDir, "personas", personaFile), "utf8");
+    const body = derivedBodyFor(markdown, persona, variant, agentId);
+
     if (!existsSync(agentPath)) {
       // Create path: same content rules as generateAgents (frontmatter with
       // skill permissions + doctrine stamp), missing-file bootstrap only.
@@ -314,14 +340,20 @@ export function refreshAgents(projectDir) {
     }
     const custom = extractCustomBlock(existing.body);
 
-    const markdown = readFileSync(join(packDir, "personas", personaFile), "utf8");
-    const body = derivedBodyFor(markdown, persona, variant, agentId);
-    // doctrine-sha256 is derived metadata like pack-version: refresh owns it
-    // (existing files keep everything else in their frontmatter verbatim).
-    const fmLines = existing.frontmatter.split("\n")
-      .filter((l) => !/^pack-version:\s*/.test(l) && !/^doctrine-sha256:\s*/.test(l));
-    fmLines.push(`doctrine-sha256: ${sha256(body)}`);
-    if (packVersion) fmLines.push(`pack-version: ${packVersion}`);
+    // Pack-owned frontmatter (description, mode, permissions, doctrine-sha256,
+    // pack-version) is regenerated; model and any user keys are preserved.
+    const rest = stripPackOwnedFrontmatter(existing.frontmatter.split("\n"));
+    const modelLine = rest.find((l) => /^model:\s*/.test(l));
+    const restNoModel = modelLine ? rest.filter((l) => l !== modelLine) : rest;
+    const fmLines = [
+      `description: ${persona}${variant ? ` ${variant}` : ""} — oh-my-openchamber persona agent`,
+      "mode: subagent",
+      ...(modelLine ? [modelLine] : []),
+      ...skillPermissionsYaml(agentId),
+      `doctrine-sha256: ${sha256(body)}`,
+      ...(packVersion ? [`pack-version: ${packVersion}`] : []),
+      ...restNoModel,
+    ];
     const nextBody = custom
       ? [body.trimEnd(), "", custom, ""].join("\n")
       : body;
