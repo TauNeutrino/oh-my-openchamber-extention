@@ -15,7 +15,7 @@ console.log(`building omoc-manager v${pkg.version}`);
 const PACK_REPO = process.env.PACK_REPO ?? path.resolve('..', 'openchamber-orchestration');
 const PACK_OUT = 'service/pack';
 
-const PACK_DIRS = ['personas', 'protocols', 'templates', path.join('skills', 'model-chains')];
+const PACK_DIRS = ['personas', 'protocols', 'templates', path.join('skills', 'model-chains'), path.join('skills', 'codegraph')];
 const PACK_FILES = ['pack.json', 'generate-agents.mjs', 'conductor.md', 'chains.json', 'routes.md'];
 
 const missing = [
