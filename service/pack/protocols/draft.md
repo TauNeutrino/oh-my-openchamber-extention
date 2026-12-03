@@ -4,7 +4,7 @@ Owner: conductor. Target: one work-order file at `.openchamber/orders/<slug>.md`
 
 ## 1. Research first
 
-Parallel read-only waves through `seeker/codebase` and `seeker/docs`; `architect` and `academic` as advisory personas when available. Do not interview before the mechanism is understood.
+Parallel read-only waves through `seeker` (local codebase and docs & upstream modes); `architect` and `academic` as advisory personas when available. Do not interview before the mechanism is understood.
 
 ## 2. Classify intent
 

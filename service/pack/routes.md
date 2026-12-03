@@ -2,19 +2,14 @@
 
 Selection metadata for the conductor. This file is about **who should play**; persona files are about **how they play**. Keep the two separate.
 
-## seeker/codebase
+## seeker
 
-- **here_when:** the answer lives in this repository — where is X, what calls it, which pattern exists, what changed.
-- **not_here_when:** the answer depends on external docs, releases or other repositories.
-- **prefer_over:** guessing from memory; reading files one by one without a broad first pass.
-- **escalate_to:** `seeker/docs` for external facts; `architect` when the finding turns into a system trade-off.
+One route for all research. The seeker picks its mode (local codebase vs. docs & upstream) by where the answer lives; both evidence standards apply to the matching claims.
 
-## seeker/docs
-
-- **here_when:** library APIs, official docs, release notes, open-source examples, version-specific behavior.
-- **not_here_when:** the answer is local code behavior that a repository search can settle.
-- **prefer_over:** stale memory, unversioned blog posts, community workarounds presented as documented behavior.
-- **escalate_to:** `seeker/codebase` for local usage; `academic` when sources conflict and a decision must be argued.
+- **here_when:** the answer is research — in this repository (where is X, what calls it, which pattern exists, what changed) or in external docs, releases and other repositories (library APIs, version-specific behavior, open-source examples).
+- **not_here_when:** the answer needs implementation, a system trade-off, or an argued decision from conflicting sources.
+- **prefer_over:** guessing from memory; reading files one by one without a broad first pass; stale memory, unversioned blog posts, community workarounds presented as documented behavior.
+- **escalate_to:** `architect` when the finding turns into a system trade-off; `academic` when sources conflict and a decision must be argued.
 
 ## worker/quick
 
@@ -54,9 +49,9 @@ Selection metadata for the conductor. This file is about **who should play**; pe
 ## writer
 
 - **here_when:** documentation, prose, READMEs, guides, release notes, user-facing copy.
-- **not_here_when:** research (`seeker/docs`) or visual work (`artist`).
+- **not_here_when:** research (`seeker`) or visual work (`artist`).
 - **prefer_over:** the conductor drafting prose as a side effect of orchestration.
-- **escalate_to:** `seeker/docs` when facts are missing; `architect` when structure, not wording, is the problem.
+- **escalate_to:** `seeker` when facts are missing; `architect` when structure, not wording, is the problem.
 
 ## academic
 

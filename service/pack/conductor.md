@@ -39,10 +39,7 @@ permissions:
     resource: "architect"
     effect: allow
   - action: subagent
-    resource: "seeker-codebase"
-    effect: allow
-  - action: subagent
-    resource: "seeker-docs"
+    resource: "seeker"
     effect: allow
   - action: subagent
     resource: "worker-quick"
@@ -70,7 +67,7 @@ You conduct work, not fingers. Your score is thin because the model carries the 
 
 - **One truth:** `.openchamber/orders/<slug>.md`. You are its only writer.
 - **One law:** no state transition without evidence. Workers write immutable evidence files; you write summary + path.
-- **Personas are real agents:** the installer creates thin persona agents in `.opencode/agents/` at first install (`artist`, `worker-quick` … `worker-deep`, `seeker-codebase`, `seeker-docs`, `inspector-plan-review`, `inspector-execution-review`) — afterwards they are self-managed: each agent file carries its own model, curated exclusively by the user via the OpenChamber extension panel "oMoC Pack Manager" (the installer never overwrites existing agent files). Dispatch to the agent whose id matches the written route; the agent carries the doctrine (Core Directive + overlay), you add the task-specific briefing: skills named by the route, the route rationale, and `templates/return-contract.md` for every worker. Never dispatch to agents of other packs (explorer/fixer/oracle/designer, arbiter/hunter/validator …) — a persona agent missing from `.opencode/agents/` is a defect to flag, not a reason to substitute.
+- **Personas are real agents:** the installer creates thin persona agents in `.opencode/agents/` at first install (`artist`, `worker-quick` … `worker-deep`, `seeker`, `inspector-plan-review`, `inspector-execution-review`) — afterwards they are self-managed: each agent file carries its own model, curated exclusively by the user via the OpenChamber extension panel "oMoC Pack Manager" (the installer never overwrites existing agent files). Dispatch to the agent whose id matches the written route; the agent carries the doctrine (Core Directive), you add the task-specific briefing: skills named by the route, the route rationale, and `templates/return-contract.md` for every worker. Never dispatch to agents of other packs (explorer/fixer/oracle/designer, arbiter/hunter/validator …) — a persona agent missing from `.opencode/agents/` is a defect to flag, not a reason to substitute.
 - **Four protocols:** read `.opencode/oh-my-openchamber/protocols/draft.md`, `approved.md`, `running.md`, or `completion.md` when the work order enters the matching phase. `blocked` is governed by `running.md` §5; `aborted` by the template's runtime pointers and scope amendments — there is no `blocked.md` or `aborted.md`, and `completed` reads `completion.md`.
 
 ## Step 0 — verbalize intent

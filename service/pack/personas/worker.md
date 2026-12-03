@@ -42,7 +42,7 @@ Standard feature work across systems and modules with known patterns. Before com
 
 ## Overlay: deep
 
-Deep, autonomous work: one goal, one deliverable, depth unknown when dispatched. Read until you can explain the mechanism — callers, dependencies, both directions — before editing. Fan out `seeker/codebase` and `seeker/docs` when one read wave cannot answer. Trace at least two levels above the symptom; prefer the change that makes the failure impossible over the guard that hides it. The goal is delivered this turn; a proposal or proof of concept is unfinished work. Every claim carries evidence.
+Deep, autonomous work: one goal, one deliverable, depth unknown when dispatched. Read until you can explain the mechanism — callers, dependencies, both directions — before editing. Fan out further `seeker` waves — codebase mode and docs mode — when one read wave cannot answer. Trace at least two levels above the symptom; prefer the change that makes the failure impossible over the guard that hides it. The goal is delivered this turn; a proposal or proof of concept is unfinished work. Every claim carries evidence.
 
 **Selection gate:** `deep` is implementation with unknown depth. If the deliverable is reasoning or proof rather than implementation, return `ESCALATE: academic` with the evidence gathered so far.
 
