@@ -28,3 +28,7 @@ OpenChamber-Extension (Panel + Host-Service). **Keine eigene Pack-Doctrine** —
    pack-eigenen Skills und alle Agentendateien inkl. `conductor.md`
    (Modelle/custom-Blöcke gehen verloren), setzt `chains.json` auf die
    Pack-Defaults zurück und installiert anschließend aus dem gebündelten Pack neu.
+   Deaktivieren (`POST /deactivate`) entfernt Pack-Verzeichnis, pack-eigene
+   Skills und alle Agentendateien (inkl. `conductor.md`; Modelle/custom-Blöcke
+   gehen verloren), ohne neu zu installieren; eigene User-Skills unter
+   `.opencode/skills/` bleiben erhalten.

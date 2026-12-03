@@ -39,6 +39,10 @@ Repo-1-Release per CI und released die **Extension** selbst (Tag `ext/vX.Y.Z`).
    Pack-Verzeichnis, pack-eigene Skills und alle Agentendateien inkl.
    `conductor.md` (Modelle/custom-Blöcke gehen verloren), setzt `chains.json`
    auf Pack-Defaults zurück und installiert aus dem gebündelten Pack neu.
+   Deaktivieren (`POST /deactivate`) entfernt Pack-Verzeichnis, pack-eigene
+   Skills und alle Agentendateien (inkl. `conductor.md`; custom-Blöcke gehen
+   verloren), ohne neu zu installieren; eigene User-Skills unter
+   `.opencode/skills/` bleiben erhalten.
 
 Siehe auch: `AGENTS.md` in Repo 1 für die Pack-Release-Schritte
 (pack.json-Bump → Tag `pack/vX.Y.Z` → CI erzeugt Release + Manifest).

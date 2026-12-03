@@ -984,7 +984,7 @@ const runRegenerate = async (): Promise<void> => {
 
 // ------------------------------------------------------------ pack activate/update
 
-let packBusy: 'activate' | 'update-release' | 'update-bundled' | 'fresh-install' | null = null;
+let packBusy: 'activate' | 'update-release' | 'update-bundled' | 'fresh-install' | 'deactivate' | null = null;
 
 /** Summarises an activate/update response for the feedback banner. */
 const packOutputDetail = (raw: Record<string, unknown>): string | undefined => {
@@ -1055,6 +1055,24 @@ const runFreshInstall = async (): Promise<void> => {
     paint();
   } catch (error) {
     showBanner({ tone: 'error', title: 'Fresh-Install fehlgeschlagen', detail: errorDetail(error) });
+  } finally {
+    packBusy = null;
+    paint();
+  }
+};
+
+const runDeactivate = async (): Promise<void> => {
+  if (packBusy) return;
+  packBusy = 'deactivate';
+  paint();
+  try {
+    const raw = await serviceRequest('POST', '/deactivate', { body: { projectDir } }) as Record<string, unknown>;
+    appState = { kind: 'ready', state: stateFromRaw(raw) };
+    clearEditorCaches();
+    showBanner({ tone: 'success', title: 'Pack deaktiviert', detail: packOutputDetail(raw) }, 12_000);
+    paint();
+  } catch (error) {
+    showBanner({ tone: 'error', title: 'Deaktivierung fehlgeschlagen', detail: errorDetail(error) });
   } finally {
     packBusy = null;
     paint();
@@ -1406,6 +1424,29 @@ const buildAgentsTab = (state: ServiceState): HTMLElement => {
   });
   freshButton.addEventListener('blur', disarmFresh);
   toolbar.append(freshButton);
+  const deactivateButton = el('button', `omoc-btn-ghost${packBusy === 'deactivate' ? ' is-busy' : ''}`, 'Pack deaktivieren') as HTMLButtonElement;
+  deactivateButton.type = 'button';
+  deactivateButton.disabled = packBusy !== null || !projectDir.trim();
+  deactivateButton.title = 'Destruktiv: entfernt Pack-Verzeichnis, pack-eigene Skills und ALLE Agentendateien (inkl. conductor.md, Modelle und custom-Blöcke). Es wird nichts neu installiert; eigene User-Skills bleiben.';
+  let deactivateArmed = false;
+  const disarmDeactivate = () => {
+    deactivateArmed = false;
+    deactivateButton.textContent = 'Pack deaktivieren';
+    deactivateButton.classList.remove('is-danger');
+  };
+  deactivateButton.addEventListener('click', () => {
+    if (!deactivateArmed) {
+      deactivateArmed = true;
+      deactivateButton.textContent = 'Wirklich deaktivieren? Nichts wird neu installiert';
+      deactivateButton.classList.add('is-danger');
+      deactivateButton.focus();
+      return;
+    }
+    disarmDeactivate();
+    void runDeactivate();
+  });
+  deactivateButton.addEventListener('blur', disarmDeactivate);
+  toolbar.append(deactivateButton);
   const refresh = el('button', 'omoc-btn-ghost', 'Zustand neu laden');
   refresh.type = 'button';
   refresh.disabled = regenerating;

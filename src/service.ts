@@ -35,7 +35,7 @@ const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
 if (!PORT) throw new Error('OPENCHAMBER_SERVICE_PORT missing');
 if (!TOKEN) throw new Error('OPENCHAMBER_SERVICE_TOKEN missing');
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 /** The generator writes agent files and reads persona doctrine; give it room, but not forever. */
 const GENERATE_TIMEOUT_MS = 30_000;
 /** POST bodies carry a whole agent prompt body (up to 100 000 chars); JSON escaping can inflate that. */
@@ -1074,19 +1074,39 @@ const handleActivate = async (res: http.ServerResponse, projectDir: string): Pro
 };
 
 /**
- * Destructive reset for a fresh install: the pack directory, the pack-owned
- * skills and every top-level agent file (conductor.md included) are deleted.
- * Models and `<!-- custom:begin -->` blocks are intentionally lost — that is
- * the point of the option; user skills stay untouched.
+ * Destructive removal shared by fresh-install (reset before reinstall) and
+ * deactivate (no reinstall): the pack directory, the pack-owned skills and
+ * every top-level agent file (conductor.md included) are deleted. Models and
+ * `<!-- custom:begin -->` blocks are intentionally lost; user skills stay.
  */
-const resetProjectForFreshInstall = async (projectDir: string): Promise<string[]> => {
+type RemovePackOptions = {
+  /** Appended to the agent-file step, e.g. " (inkl. conductor.md)". */
+  agentSuffix?: string;
+  /** Step shown instead of the pack-dir step when the pack was not installed. */
+  uninstalledMessage?: string;
+};
+
+const removePackFromProject = async (
+  projectDir: string,
+  stepPrefix: string,
+  options: RemovePackOptions = {},
+): Promise<string[]> => {
   const steps: string[] = [];
-  await fsp.rm(path.join(projectDir, '.opencode', 'oh-my-openchamber'), { recursive: true, force: true });
-  steps.push('Fresh-Install: Pack-Verzeichnis entfernt');
+  const packDir = path.join(projectDir, '.opencode', 'oh-my-openchamber');
+  let packExisted = true;
+  try {
+    await fsp.access(packDir);
+  } catch {
+    packExisted = false;
+  }
+  await fsp.rm(packDir, { recursive: true, force: true });
+  steps.push(packExisted || !options.uninstalledMessage
+    ? `${stepPrefix}: Pack-Verzeichnis entfernt`
+    : options.uninstalledMessage);
   for (const skill of ['model-chains', 'codegraph']) {
     await fsp.rm(path.join(projectDir, '.opencode', 'skills', skill), { recursive: true, force: true });
   }
-  steps.push('Fresh-Install: pack-eigene Skills entfernt');
+  steps.push(`${stepPrefix}: pack-eigene Skills entfernt`);
   const agentsDir = path.join(projectDir, '.opencode', 'agents');
   let removed = 0;
   try {
@@ -1101,14 +1121,27 @@ const resetProjectForFreshInstall = async (projectDir: string): Promise<string[]
   } catch {
     // No agents directory yet — nothing to delete.
   }
-  steps.push(`Fresh-Install: ${removed} Agentendateien entfernt`);
+  steps.push(`${stepPrefix}: ${removed} Agentendateien entfernt${options.agentSuffix ?? ''}`);
   return steps;
 };
 
 /** Full reset, then the exact /activate flow from the bundled pack. */
 const handleFreshInstall = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
-  const resetSteps = await resetProjectForFreshInstall(projectDir);
+  const resetSteps = await removePackFromProject(projectDir, 'Fresh-Install');
   await activateIntoProject(res, projectDir, resetSteps);
+};
+
+/**
+ * Destructive removal without reinstall: reuses the fresh-install reset and
+ * returns the post-removal state (buildState degrades to packInstalled:false).
+ * Fail-soft when the pack was never installed.
+ */
+const handleDeactivate = async (res: http.ServerResponse, projectDir: string): Promise<void> => {
+  const steps = await removePackFromProject(projectDir, 'Deaktiviert', {
+    agentSuffix: ' (inkl. conductor.md)',
+    uninstalledMessage: 'Pack war nicht aktiviert — Agentendateien aufgeräumt',
+  });
+  send(res, 200, { ...(await buildState(projectDir)), output: { steps } });
 };
 
 /**
@@ -1420,6 +1453,11 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/fresh-install' && req.method === 'POST') {
       const body = await readBody(req);
       await handleFreshInstall(res, await absoluteDir(body.projectDir, 'projectDir'));
+      return;
+    }
+    if (url.pathname === '/deactivate' && req.method === 'POST') {
+      const body = await readBody(req);
+      await handleDeactivate(res, await absoluteDir(body.projectDir, 'projectDir'));
       return;
     }
     if (url.pathname === '/update-pack' && req.method === 'POST') {
