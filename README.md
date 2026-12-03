@@ -15,6 +15,7 @@ im jeweiligen Projekt unter `.opencode/`.
   bleiben erhalten; der Panel zeigt veraltete Agenten („veraltet“) und das
   Versionsverhältnis (installiert → verfügbar) an.
 - `chains.json` ist Referenz-Dokumentation (kein Drift/Fehler).
+- **Releases:** Pack-Releases entstehen in Repo 1 ([oh-my-openchamber](https://github.com/TauNeutrino/oh-my-openchamber), Tag `pack/vX.Y.Z`); die CI dieses Repos bündelt das neueste Release stündlich und taggt `ext/pack-vX.Y.Z`. Neuere Pack-Releases kann die Extension zusätzlich direkt ziehen (Runtime-Pull über `pack-manifest.json`). Details: [AGENTS.md](AGENTS.md) und [docs/RELEASE.md](docs/RELEASE.md).
 - Zusätzlich liest es den Report des Routing-Harness
   (`evals/results/report.json`) aus dem Pack-Quellverzeichnis.
 

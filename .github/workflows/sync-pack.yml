@@ -1,0 +1,77 @@
+name: sync-pack
+# Keeps the bundled pack in service/pack/ at the latest oh-my-openchamber release.
+# Runs hourly and on manual dispatch: when repo 1 has a newer pack release than the
+# bundled one, rebuild the extension bundles and tag an extension release.
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Determine latest pack release
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=$(gh api repos/TauNeutrino/oh-my-openchamber/releases/latest --jq '.tag_name')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "latest pack release: $TAG"
+
+      - name: Compare with bundled version
+        id: bundled
+        run: |
+          VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('service/pack/pack.json','utf8')).version)" 2>/dev/null || echo "0.0.0")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "bundled pack version: $VERSION"
+
+      - name: Skip when unchanged
+        if: steps.latest.outputs.tag == format('pack/v{0}', steps.bundled.outputs.version)
+        run: |
+          echo "Bundled pack already at ${{ steps.bundled.outputs.version }} — nothing to do."
+          echo "CHANGED=false" >> "$GITHUB_ENV"
+
+      - name: Checkout pack source at release tag
+        if: env.CHANGED != 'false'
+        uses: actions/checkout@v4
+        with:
+          repository: TauNeutrino/oh-my-openchamber
+          ref: ${{ steps.latest.outputs.tag }}
+          path: pack-src
+
+      - name: Rebuild bundles with latest release
+        if: env.CHANGED != 'false'
+        run: |
+          npm ci
+          PACK_REPO="$GITHUB_WORKSPACE/pack-src" npm run build
+
+      - name: Commit bundles and tag extension release
+        if: env.CHANGED != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('pack-src/pack.json','utf8')).version)")
+          git config user.name "TauNeutrino"
+          git config user.email "1600410+TauNeutrino@users.noreply.github.com"
+          git add panel/main.js service/main.js service/pack
+          git commit -m "sync: bundle oh-my-openchamber v$VERSION (${TAG})"
+          git push origin master
+          TAG="${{ steps.latest.outputs.tag }}"
+          if gh release view "ext/$TAG" >/dev/null 2>&1; then
+            echo "release ext/$TAG already exists"
+          else
+            gh release create "ext/$TAG" \
+              --title "oMoC Pack Manager — bundles oh-my-openchamber ${TAG#pack/}" \
+              --notes "Bundled oh-my-openchamber ${TAG#pack/}. Install via OpenChamber → Settings → Extensions (git URL). Runtime pulls of newer pack releases are supported directly from the repo 1 releases."
+          fi
