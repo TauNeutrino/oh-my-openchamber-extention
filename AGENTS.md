@@ -34,4 +34,7 @@ OpenChamber-Extension (Panel + Host-Service). **Keine eigene Pack-Doctrine** —
    `.opencode/skills/` bleiben erhalten. Die Modellauswahl im Panel nutzt die
    OpenCode-Modellliste (`opencode api get /api/model`, nur Chat-Modelle);
    konfigurierte, aber nicht verfügbare Modelle werden sofort markiert
-   (fail-soft neutral, wenn die Liste nicht abrufbar ist).
+   (fail-soft neutral, wenn die Liste nicht abrufbar ist). Der Service überwacht
+   sein eigenes Bundle (`service/main.js`) und startet sich bei einer
+   On-Disk-Aktualisierung selbst neu (graceful handover; schlägt der Ersatz fehl,
+   läuft der alte Code weiter).

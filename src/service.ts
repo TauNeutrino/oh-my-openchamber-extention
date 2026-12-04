@@ -26,7 +26,8 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +37,7 @@ const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
 if (!PORT) throw new Error('OPENCHAMBER_SERVICE_PORT missing');
 if (!TOKEN) throw new Error('OPENCHAMBER_SERVICE_TOKEN missing');
 
-const VERSION = '0.8.0';
+const VERSION = '0.9.0';
 /** The generator writes agent files and reads persona doctrine; give it room, but not forever. */
 const GENERATE_TIMEOUT_MS = 30_000;
 /** POST bodies carry a whole agent prompt body (up to 100 000 chars); JSON escaping can inflate that. */
@@ -50,6 +51,21 @@ const MAX_BODY_LENGTH = 100_000;
  * MIME allowlist from the package root.
  */
 const BUNDLED_PACK_DIR = fileURLToPath(new URL('./pack/', import.meta.url));
+
+/**
+ * Self-update: the running bundle watches itself. When the extension is
+ * updated on disk (CI/git pull replaces service/main.js), a replacement child
+ * is spawned with the same port + token; the parent releases the port, waits
+ * until the child serves /health, then exits. A failed replacement leaves the
+ * old code running.
+ */
+const SELF_BUNDLE_PATH = fileURLToPath(import.meta.url);
+const SELF_RESTART_ENV = 'OMOC_SERVICE_SELF_RESTART';
+const SELF_RESTART_NONCE_ENV = 'OMOC_SERVICE_RESTART_NONCE';
+const SELF_RESTART_DEBOUNCE_MS = 750;
+const SELF_RESTART_TIMEOUT_MS = 10_000;
+const SELF_RESTART_MIN_INTERVAL_MS = 10_000;
+const SELF_RESTART_IS_CHILD = process.env[SELF_RESTART_ENV] === '1';
 
 /**
  * Runtime release-pull: repo 1 cuts pack releases (tag `pack/vX.Y.Z`, GitHub
@@ -1662,6 +1678,199 @@ const handleSetAgentBody = async (res: http.ServerResponse, projectDir: string, 
   send(res, 200, { ok: true, agentId, bodyLength: newBody.length });
 };
 
+// --------------------------------------------------------------- self-update
+
+const hashFile = async (file: string): Promise<string> =>
+  crypto.createHash('sha256').update(await fsp.readFile(file)).digest('hex');
+
+let selfWatcher: fs.FSWatcher | null = null;
+let selfDirWatcher: fs.FSWatcher | null = null;
+let selfMtimeMs = 0;
+let selfHash = '';
+let selfFingerprintReady = false;
+let selfDebounce: NodeJS.Timeout | null = null;
+let selfRestartInFlight = false;
+let selfLastRestartAt = 0;
+let selfWatcherWarned = false;
+let bindRetryUntil = SELF_RESTART_IS_CHILD ? Date.now() + SELF_RESTART_TIMEOUT_MS : 0;
+
+const warnSelfWatch = (detail: string): void => {
+  if (selfWatcherWarned) return;
+  selfWatcherWarned = true;
+  console.warn(`Service-Update: eigener Bundle-Watcher nicht verfügbar (${detail}) — kein Selbst-Neustart.`);
+};
+
+const closeSelfWatchers = (): void => {
+  for (const watcher of [selfWatcher, selfDirWatcher]) {
+    try {
+      watcher?.close();
+    } catch {
+      // already closed
+    }
+  }
+  selfWatcher = null;
+  selfDirWatcher = null;
+};
+
+const onSelfBundleEvent = (): void => {
+  if (selfRestartInFlight || !selfFingerprintReady) return;
+  if (selfDebounce) clearTimeout(selfDebounce);
+  selfDebounce = setTimeout(() => {
+    selfDebounce = null;
+    void handleSelfBundleChange();
+  }, SELF_RESTART_DEBOUNCE_MS);
+};
+
+/** Watch the bundle file; the parent-directory watcher also covers atomic replace. */
+const armSelfWatcher = (): void => {
+  closeSelfWatchers();
+  let armed = false;
+  try {
+    selfWatcher = fs.watch(SELF_BUNDLE_PATH, () => onSelfBundleEvent());
+    selfWatcher.on('error', () => { /* directory watcher remains the fallback */ });
+    armed = true;
+  } catch {
+    // fall back to the parent directory below
+  }
+  try {
+    selfDirWatcher = fs.watch(path.dirname(SELF_BUNDLE_PATH), (_event, filename) => {
+      if (!filename || filename.toString() === path.basename(SELF_BUNDLE_PATH)) onSelfBundleEvent();
+    });
+    selfDirWatcher.on('error', () => { /* fail soft */ });
+    armed = true;
+  } catch {
+    // no watcher available at all
+  }
+  if (!armed) warnSelfWatch('fs.watch fehlgeschlagen');
+};
+
+/** Records the running bundle's own startup mtime+hash and arms the watcher. */
+const initSelfFingerprint = async (): Promise<void> => {
+  try {
+    const stat = await fsp.stat(SELF_BUNDLE_PATH);
+    selfMtimeMs = stat.mtimeMs;
+    selfHash = await hashFile(SELF_BUNDLE_PATH);
+    selfFingerprintReady = true;
+    armSelfWatcher();
+  } catch (error) {
+    warnSelfWatch(error instanceof Error ? error.message : String(error));
+  }
+};
+
+const startSelfWatch = (): void => {
+  if (selfFingerprintReady) {
+    armSelfWatcher();
+    return;
+  }
+  void initSelfFingerprint();
+};
+
+/** A good self-restart exits the process; a failed one keeps the old code serving. */
+const performSelfRestart = async (): Promise<boolean> => {
+  const nonce = crypto.randomBytes(8).toString('hex');
+  selfLastRestartAt = Date.now();
+  let childExited = false;
+  let childPid: number | null = null;
+  try {
+    const child = spawn(process.execPath, [SELF_BUNDLE_PATH], {
+      env: { ...process.env, [SELF_RESTART_ENV]: '1', [SELF_RESTART_NONCE_ENV]: nonce },
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    childPid = typeof child.pid === 'number' ? child.pid : null;
+    child.on('exit', () => {
+      childExited = true;
+    });
+    child.on('error', () => {
+      childExited = true;
+    });
+    child.unref();
+  } catch (error) {
+    console.warn(`Service-Update fehlgeschlagen — alter Code läuft weiter (${error instanceof Error ? error.message : String(error)})`);
+    return false;
+  }
+
+  // Hand the port over: the child retries EADDRINUSE for up to 10 s.
+  try {
+    (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+  } catch {
+    // older Node: close() below still stops new connections
+  }
+  try {
+    server.close();
+  } catch {
+    // not listening
+  }
+
+  const deadline = Date.now() + SELF_RESTART_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (childExited) break;
+    try {
+      const response = await fetch(`http://127.0.0.1:${PORT}/health`, {
+        headers: { Authorization: `Bearer ${TOKEN}` },
+        signal: AbortSignal.timeout(1500),
+      });
+      if (response.ok) {
+        const body = await response.json() as Record<string, unknown>;
+        if (body.restartNonce === nonce) {
+          console.log(`Service-Update: Bundle geändert, Neustart (PID ${childPid ?? '?'})`);
+          process.exit(0);
+        }
+      }
+    } catch {
+      // child has not bound the port yet
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+
+  console.warn('Service-Update fehlgeschlagen — alter Code läuft weiter');
+  if (childPid !== null) {
+    try {
+      process.kill(childPid, 'SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
+  resumeAfterFailedRestart();
+  return false;
+};
+
+/** Reclaims the port after a failed handover, then resumes serving the old code. */
+const resumeAfterFailedRestart = (): void => {
+  bindRetryUntil = Date.now() + SELF_RESTART_TIMEOUT_MS;
+  listenServer();
+};
+/** Debounced change check: only a real content change (mtime AND hash) restarts. */
+const handleSelfBundleChange = async (): Promise<void> => {
+  if (selfRestartInFlight || !selfFingerprintReady) return;
+  if (selfLastRestartAt > 0 && Date.now() - selfLastRestartAt < SELF_RESTART_MIN_INTERVAL_MS) return;
+  let stat: Awaited<ReturnType<typeof fsp.stat>>;
+  let hash: string;
+  try {
+    stat = await fsp.stat(SELF_BUNDLE_PATH);
+    hash = await hashFile(SELF_BUNDLE_PATH);
+  } catch {
+    return; // mid-replace: the next watcher event retries
+  }
+  if (stat.mtimeMs === selfMtimeMs || hash === selfHash) return;
+  selfRestartInFlight = true;
+  try {
+    const restarted = await performSelfRestart();
+    if (!restarted) {
+      // Adopt the current (bad) bundle as the baseline so only a NEW change retries.
+      selfMtimeMs = stat.mtimeMs;
+      selfHash = hash;
+      selfLastRestartAt = 0;
+      armSelfWatcher();
+    }
+  } finally {
+    selfRestartInFlight = false;
+  }
+};
+
+// --------------------------------------------------------------- self-update
+
 const server = http.createServer(async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'POST') {
     send(res, 405, { ok: false, error: 'method-not-allowed' });
@@ -1675,7 +1884,13 @@ const server = http.createServer(async (req, res) => {
   try {
     // The host polls GET /health to decide the service has become ready.
     if (url.pathname === '/health') {
-      send(res, 200, { ok: true, startedAt: STARTED_AT, version: VERSION });
+      send(res, 200, {
+        ok: true,
+        startedAt: STARTED_AT,
+        version: VERSION,
+        pid: process.pid,
+        restartNonce: process.env[SELF_RESTART_NONCE_ENV] ?? null,
+      });
       return;
     }
     if (url.pathname === '/models' && req.method === 'GET') {
@@ -1741,9 +1956,24 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  process.send?.({ readiness: 'listening' });
+function listenServer(): void {
+  server.listen(PORT, '127.0.0.1', () => {
+    process.send?.({ readiness: 'listening' });
+    startSelfWatch();
+  });
+}
+
+server.on('error', (error: NodeJS.ErrnoException) => {
+  // Only a self-restart replacement (or the parent reclaiming its port after a
+  // failed handover) tolerates the old process still holding it briefly.
+  if (error.code === 'EADDRINUSE' && Date.now() < bindRetryUntil) {
+    setTimeout(() => listenServer(), 200);
+    return;
+  }
+  throw error;
 });
+
+listenServer();
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => {

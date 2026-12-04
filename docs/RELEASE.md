@@ -45,7 +45,10 @@ Repo-1-Release per CI und released die **Extension** selbst (Tag `ext/vX.Y.Z`).
    `.opencode/skills/` bleiben erhalten. Die Modellauswahl im Panel nutzt die
    OpenCode-Modellliste (`opencode api get /api/model`, nur Chat-Modelle);
    konfigurierte, aber nicht verfügbare Modelle werden sofort markiert
-   (fail-soft neutral, wenn die Liste nicht abrufbar ist).
+   (fail-soft neutral, wenn die Liste nicht abrufbar ist). Der Service überwacht
+   sein eigenes Bundle (`service/main.js`) und startet sich bei einer
+   On-Disk-Aktualisierung selbst neu (graceful handover; schlägt der Ersatz fehl,
+   läuft der alte Code weiter).
 
 Siehe auch: `AGENTS.md` in Repo 1 für die Pack-Release-Schritte
 (pack.json-Bump → Tag `pack/vX.Y.Z` → CI erzeugt Release + Manifest).
