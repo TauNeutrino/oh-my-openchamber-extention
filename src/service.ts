@@ -37,7 +37,7 @@ const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
 if (!PORT) throw new Error('OPENCHAMBER_SERVICE_PORT missing');
 if (!TOKEN) throw new Error('OPENCHAMBER_SERVICE_TOKEN missing');
 
-const VERSION = '0.9.0';
+const VERSION = '0.10.0';
 /** The generator writes agent files and reads persona doctrine; give it room, but not forever. */
 const GENERATE_TIMEOUT_MS = 30_000;
 /** POST bodies carry a whole agent prompt body (up to 100 000 chars); JSON escaping can inflate that. */
@@ -66,6 +66,9 @@ const SELF_RESTART_DEBOUNCE_MS = 750;
 const SELF_RESTART_TIMEOUT_MS = 10_000;
 const SELF_RESTART_MIN_INTERVAL_MS = 10_000;
 const SELF_RESTART_IS_CHILD = process.env[SELF_RESTART_ENV] === '1';
+/** Normal/host-respawn startup tolerates a lingering old listener briefly. */
+const HOST_RESPAWN_BIND_RETRY_MS = 3000;
+const BIND_RETRY_INTERVAL_MS = 200;
 
 /**
  * Runtime release-pull: repo 1 cuts pack releases (tag `pack/vX.Y.Z`, GitHub
@@ -662,7 +665,7 @@ const readOpencodeModelApi = (bin: string): Promise<string> =>
     );
   });
 
-/** `{ location, data: [...] }` → chat-only, deduped, provider/model-sorted model list. */
+/** `{ location, data: [...] }` → tool-capable chat models only, deduped, provider/model-sorted. */
 const parseModelCatalog = (raw: string): ModelInfo[] => {
   const parsed = JSON.parse(raw) as unknown;
   const record = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
@@ -671,7 +674,12 @@ const parseModelCatalog = (raw: string): ModelInfo[] => {
   for (const entry of data) {
     if (!entry || typeof entry !== 'object') continue;
     const value = entry as Record<string, unknown>;
-    if (value.type !== 'chat') continue; // only chat models may drive persona subagents
+    // Persona subagents need tool support; a missing capabilities.tools is
+    // treated as NOT available (false negatives beat wrong models).
+    const capabilities = value.capabilities && typeof value.capabilities === 'object'
+      ? value.capabilities as Record<string, unknown>
+      : null;
+    if (value.type !== 'chat' || capabilities?.tools !== true) continue;
     const providerID = typeof value.providerID === 'string' ? value.providerID.trim() : '';
     const modelID = typeof value.modelID === 'string' ? value.modelID.trim() : '';
     if (!providerID || !modelID) continue;
@@ -1692,7 +1700,11 @@ let selfDebounce: NodeJS.Timeout | null = null;
 let selfRestartInFlight = false;
 let selfLastRestartAt = 0;
 let selfWatcherWarned = false;
-let bindRetryUntil = SELF_RESTART_IS_CHILD ? Date.now() + SELF_RESTART_TIMEOUT_MS : 0;
+let bindRetryAttempts = 0;
+// Self-restart replacements get 10 s to take over from their parent; a normal
+// startup (including a host respawn after a kill) retries ~3 s for a socket
+// that is still closing, then fails with a clear error.
+let bindRetryUntil = Date.now() + (SELF_RESTART_IS_CHILD ? SELF_RESTART_TIMEOUT_MS : HOST_RESPAWN_BIND_RETRY_MS);
 
 const warnSelfWatch = (detail: string): void => {
   if (selfWatcherWarned) return;
@@ -1957,20 +1969,26 @@ const server = http.createServer(async (req, res) => {
 });
 
 function listenServer(): void {
-  server.listen(PORT, '127.0.0.1', () => {
-    process.send?.({ readiness: 'listening' });
-    startSelfWatch();
-  });
+  server.listen(PORT, '127.0.0.1');
 }
 
+server.on('listening', () => {
+  process.send?.({ readiness: 'listening' });
+  startSelfWatch();
+});
+
 server.on('error', (error: NodeJS.ErrnoException) => {
-  // Only a self-restart replacement (or the parent reclaiming its port after a
-  // failed handover) tolerates the old process still holding it briefly.
+  // Self-restart replacements wait up to 10 s for the parent's port; normal
+  // startup (host respawn) retries ~3 s for a lingering socket, then fails.
   if (error.code === 'EADDRINUSE' && Date.now() < bindRetryUntil) {
-    setTimeout(() => listenServer(), 200);
+    bindRetryAttempts += 1;
+    const remainingMs = Math.max(0, bindRetryUntil - Date.now());
+    console.warn(`Service: Port ${PORT} belegt (EADDRINUSE) — Retry ${bindRetryAttempts} in ${BIND_RETRY_INTERVAL_MS} ms (noch ~${Math.ceil(remainingMs / 1000)} s).`);
+    setTimeout(() => listenServer(), BIND_RETRY_INTERVAL_MS);
     return;
   }
-  throw error;
+  console.error(`Service konnte Port ${PORT} nicht binden (${error.code ?? 'error'}): ${error.message}`);
+  process.exit(1);
 });
 
 listenServer();

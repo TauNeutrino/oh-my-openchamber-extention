@@ -32,7 +32,8 @@ OpenChamber-Extension (Panel + Host-Service). **Keine eigene Pack-Doctrine** —
    Skills und alle Agentendateien (inkl. `conductor.md`; Modelle/custom-Blöcke
    gehen verloren), ohne neu zu installieren; eigene User-Skills unter
    `.opencode/skills/` bleiben erhalten. Die Modellauswahl im Panel nutzt die
-   OpenCode-Modellliste (`opencode api get /api/model`, nur Chat-Modelle);
+   OpenCode-Modellliste (`opencode api get /api/model`, nur tool-fähige
+   Chat-Modelle mit `capabilities.tools`);
    konfigurierte, aber nicht verfügbare Modelle werden sofort markiert
    (fail-soft neutral, wenn die Liste nicht abrufbar ist). Der Service überwacht
    sein eigenes Bundle (`service/main.js`) und startet sich bei einer
